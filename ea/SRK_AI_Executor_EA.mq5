@@ -9,10 +9,15 @@
 //|  lock, spread check, news / Friday / CME filters, stale-file     |
 //|  stop. Each order id is executed once. BE after TP1, runner      |
 //|  trail from the brain (tightening only), range time stop.        |
+//|  v2 MULTI-AGENT: brain v2 picks the style per market condition:  |
+//|  TREND -> single breakout + trailing runner, RANGE -> LINEAR     |
+//|  4-stage grid basket (GRID lines; this EA adds stages, sets the  |
+//|  basket TP and the last-stage SL). Journal agent logs every      |
+//|  closed trade to Common\Files\srk_journal_<symbol>.csv.          |
 //|  Attach to each symbol (any timeframe). Live trading only.       |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.00"
+#property version   "2.00"
 #property description "SRK AI Executor: trades what the SRK AI brain (VPS script) decides. Risk, daily loss, DD lock and news filters stay in the EA."
 #property description "Needs srk_ai_live.py + srk_brain.py running on the same VPS."
 
@@ -31,6 +36,10 @@ input bool   InpUseBuys         = true;  // Allow buys
 input bool   InpUseSells        = true;  // Allow sells
 input int    InpRangeHoldMin    = 240;   // Range trades: time stop (minutes, 0 = off; tested 16 x M15)
 input bool   InpTrendReverse    = true;  // New trend trade closes the opposite trend trade
+input bool   InpTradeGrid       = true;  // Execute GRID orders (RANGE market: LINEAR 4-stage basket)
+input double InpGridWorstPct    = 2.0;   // Grid: worst-case basket loss = this % of equity (sets the lot)
+input int    InpGridMaxStages   = 4;     // Grid: max stages (tested 4; more stages tested worse)
+input bool   InpGridCloseOnTrend= true;  // Grid: close basket when the brain says its timeframe turned TREND (tested)
 
 input group "===== Risk Engine ====="
 input double InpRiskTrendPct    = 0.75;  // Risk % per TREND trade (both positions together)
@@ -41,6 +50,10 @@ input double InpMaxSpreadR      = 0.20;  // Skip if spread > this x SL distance
 input double InpDailyLossPct    = 3.0;   // Daily loss stop % (0 = off)
 input double InpMaxDDPct        = 15.0;  // Max drawdown lock % from equity peak (0 = off)
 input bool   InpResetDDLock     = false; // Set true once to reset the drawdown lock
+
+input group "===== Journal agent ====="
+input bool   InpJournal         = true;  // Log every closed trade (for review / future ML)
+input string InpJournalFile     = "srk_journal"; // File prefix in Common\Files (+ _<symbol>.csv)
 
 input group "===== General ====="
 input long   InpMagicBase = 2026121400; // Magic base (gold = base, BTC = base + 1, others = base + 2)
@@ -534,6 +547,17 @@ struct BOrder
    long   valid;
   };
 
+struct GOrder
+  {
+   string id, side, lots;
+   double tp1, gap, tpd, sld;
+   int    stages;
+   long   valid;
+  };
+GOrder   gGrid[];
+bool     gCloseG = false;
+string   gAgents = "-", gGridState = "-";
+datetime gGridModT = 0;
 bool     gIsGold = false, gIsBTC = false;
 BOrder   gOrd[];
 string   gMode = "-", gNote = "-", gBrainState = "waiting for brain file";
@@ -565,7 +589,8 @@ void ReadBrain()
    if(h == INVALID_HANDLE) { gFresh = false; gBrainState = "NO FILE - start srk_ai_live.py on the VPS"; return; }
    ArrayResize(gOrd, 0);
    bool mine = false;
-   gCloseR = false; gCloseTP = false;
+   gCloseR = false; gCloseTP = false; gCloseG = false;
+   ArrayResize(gGrid, 0);
    while(!FileIsEnding(h))
      {
       string line = FileReadString(h);
@@ -589,6 +614,14 @@ void ReadBrain()
          gOrd[k].price = StringToDouble(f[6]); gOrd[k].sl = StringToDouble(f[7]);
          gOrd[k].tp1 = StringToDouble(f[8]); gOrd[k].tp2 = StringToDouble(f[9]); gOrd[k].valid = StringToInteger(f[10]);
         }
+      else if(f[0] == "GRID" && n >= 11)
+        {
+         int k = ArraySize(gGrid); ArrayResize(gGrid, k + 1);
+         gGrid[k].id = f[2]; gGrid[k].side = f[3]; gGrid[k].tp1 = StringToDouble(f[4]); gGrid[k].gap = StringToDouble(f[5]);
+         gGrid[k].tpd = StringToDouble(f[6]); gGrid[k].sld = StringToDouble(f[7]); gGrid[k].stages = (int)StringToInteger(f[8]);
+         gGrid[k].lots = f[9]; gGrid[k].valid = StringToInteger(f[10]);
+        }
+      else if(f[0] == "AGENTS" && n >= 3) gAgents = f[2];
       else if(f[0] == "TRAIL" && n >= 5)
         {
          if(f[3] == "BUY") gTrailBuy = StringToDouble(f[4]); else gTrailSell = StringToDouble(f[4]);
@@ -597,6 +630,7 @@ void ReadBrain()
         {
          if(f[2] == "R") gCloseR = true;
          if(f[2] == "TP") gCloseTP = true;
+         if(f[2] == "G")  gCloseG = true;
         }
      }
    FileClose(h);
@@ -730,6 +764,7 @@ void Execute()
      }
    if(gCloseR && CountStrat("R") > 0) CloseStrat("R", "", "brain: market " + gMode + " (range trades closed)");
    if(gCloseTP) DeletePend("T", "", "brain: mode " + gMode);
+   if(gCloseG && InpGridCloseOnTrend && GridCount() > 0) CloseGrid("brain: grid timeframe turned TREND");
    string why;
    bool ok = RiskOK(why);
    gSeedState = why;
@@ -742,6 +777,7 @@ void Execute()
       if(!listed && PendCount("T", side) > 0) DeletePend("T", side, "no longer in brain orders");
      }
    if(!ok) { DeletePend("T", "", why); return; }
+   ExecuteGrid();
 
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK), bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double lvl = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
@@ -797,6 +833,199 @@ void Execute()
      }
   }
 
+
+//+------------------------------------------------------------------+
+//| GRID basket (RANGE market) - LINEAR lots, gap/TP/last SL in ATR  |
+//+------------------------------------------------------------------+
+// info about the open grid basket: side +1/-1, stages, last entry, average price, total lots
+int GridInfo(int &side, double &lastPx, double &avg, double &lotSum)
+  {
+   side = 0; lastPx = 0; avg = 0; lotSum = 0;
+   int n = 0, best = 0; double pv = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0 || !MyPos()) continue;
+      string c = PositionGetString(POSITION_COMMENT);
+      int p = StringFind(c, " G");
+      if(p < 0) continue;
+      int stg = (int)StringToInteger(StringSubstr(c, p + 3));
+      double op = PositionGetDouble(POSITION_PRICE_OPEN), v = PositionGetDouble(POSITION_VOLUME);
+      side = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1;
+      n++; pv += op * v; lotSum += v;
+      if(stg >= best) { best = stg; lastPx = op; }
+     }
+   if(lotSum > 0) avg = pv / lotSum;
+   return n;
+  }
+
+int GridCount() { int s; double a, b, c; return GridInfo(s, a, b, c); }
+
+void CloseGrid(string why)
+  {
+   int n = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0 || !MyPos()) continue;
+      if(StringFind(PositionGetString(POSITION_COMMENT), " G") < 0) continue;
+      if(ClosePos(tk)) n++;
+     }
+   if(n > 0) Print("GRID basket closed (", n, " positions): ", why);
+  }
+
+double GridLotMult(int stage) { return GVG("G_L" + IntegerToString(stage)); }
+
+void ExecuteGrid()
+  {
+   if(!InpTradeGrid || ArraySize(gGrid) == 0) return;
+   if(GridCount() > 0) { gGridState = "basket open - new seed ignored"; return; }
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK), bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double tv = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE), ts = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double mn = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   for(int k = 0; k < ArraySize(gGrid); k++)
+     {
+      GOrder g = gGrid[k];
+      bool isBuy = (g.side == "BUY");
+      if((isBuy && !InpUseBuys) || (!isBuy && !InpUseSells)) continue;
+      if(g.valid > 0 && (long)TimeCurrent() > g.valid) continue;
+      if(GVX("ID_" + g.id)) continue;
+      if(!SeedTimeOK(isBuy, TimeCurrent())) continue;
+      if(g.gap <= 0 || g.sld <= 0 || tv <= 0 || ts <= 0) continue;
+      if(InpMaxSpreadR > 0 && (ask - bid) > InpMaxSpreadR * g.gap) { gGridState = "spread too high for grid"; continue; }
+      string ls[]; int nl = StringSplit(g.lots, ';', ls);
+      int N = MathMin(MathMin(g.stages, InpGridMaxStages), MathMin(nl, 8));
+      if(N < 1) continue;
+      // worst case = all N stages filled, then last-stage SL hit
+      double units = 0;
+      for(int i = 1; i <= N; i++) units += StringToDouble(ls[i - 1]) * ((N - i) * g.gap + g.sld);
+      double lossPerLot = units / ts * tv;
+      double mult = InpUseBrainRisk ? gRisk : 1.0;
+      if(lossPerLot <= 0 || mult <= 0) continue;
+      double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+      double base = eq * InpGridWorstPct / 100.0 * mult / lossPerLot;
+      double baseN = NormLotRaw(MathMax(base, mn), InpMaxLot);
+      double realPct = baseN * lossPerLot / eq * 100.0;
+      if(realPct > 3.0 * InpGridWorstPct)
+        { gGridState = StringFormat("account too small: min lot worst case %.1f%% > %.1f%%", realPct, 3.0 * InpGridWorstPct); GVS("ID_" + g.id, 1); continue; }
+      double e = isBuy ? ask : bid;
+      double tp1 = g.tp1;
+      if(isBuy ? tp1 <= e : tp1 >= e) tp1 = e + (isBuy ? 1 : -1) * g.tpd;   // price already past the mean
+      double l1 = NormLotRaw(baseN * StringToDouble(ls[0]), InpMaxLot);
+      GVS("ID_" + g.id, (double)g.valid);
+      if(!SendMarket(isBuy, l1, 0, tp1, InpComment + Tag("G", g.side, 1))) { gGridState = "seed order failed"; continue; }
+      GVS("G_N", N); GVS("G_GAP", g.gap); GVS("G_TPD", g.tpd); GVS("G_SLD", g.sld); GVS("G_TP1", tp1); GVS("G_BASE", baseN);
+      for(int i = 1; i <= N; i++) GVS("G_L" + IntegerToString(i), StringToDouble(ls[i - 1]));
+      gLastSignal = StringFormat("GRID %s seed @ %s TP %s | base %.2f | worst %.1f%% | gap %s", g.side, DoubleToString(e, _Digits),
+                                 DoubleToString(tp1, _Digits), baseN, realPct, DoubleToString(g.gap, _Digits));
+      gGridState = "basket started";
+      Print("AI grid seed: ", gLastSignal, " | ", g.id);
+      SigArrow(isBuy, TimeCurrent(), e);
+      return;
+     }
+  }
+
+void ManageGrid()
+  {
+   int s; double lastPx, avg, lots;
+   int n = GridInfo(s, lastPx, avg, lots);
+   if(n == 0) { if(GVG("G_N") > 0) GVS("G_N", 0); return; }
+   int N = (int)GVG("G_N");
+   double gap = GVG("G_GAP"), tpd = GVG("G_TPD"), sld = GVG("G_SLD"), base = GVG("G_BASE");
+   if(N <= 0 || gap <= 0) { gGridState = "basket open but settings lost - manage manually"; return; }
+   bool isBuy = s == 1;
+   string side = isBuy ? "BUY" : "SELL";
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID), ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double px = isBuy ? ask : bid;                       // price we would add at
+   // add next stage when price moved one gap against the last entry
+   if(n < N && (isBuy ? px <= lastPx - gap : px >= lastPx + gap))
+     {
+      double l = NormLotRaw(base * GridLotMult(n + 1), InpMaxLot);
+      if(SendMarket(isBuy, l, 0, 0, InpComment + Tag("G", side, n + 1)))
+        { Print("GRID stage ", n + 1, "/", N, " added @ ", DoubleToString(px, _Digits), " lot ", DoubleToString(l, 2)); n = GridInfo(s, lastPx, avg, lots); }
+     }
+   double tp = (n == 1) ? GVG("G_TP1") : avg + s * tpd;
+   double sl = (n >= N) ? lastPx - s * sld : 0;
+   // virtual safety (if the broker TP/SL could not be set)
+   double exitPx = isBuy ? bid : ask;
+   if(isBuy ? exitPx >= tp : exitPx <= tp) { CloseGrid("basket TP"); return; }
+   if(sl > 0 && (isBuy ? exitPx <= sl : exitPx >= sl)) { CloseGrid("last-stage SL"); return; }
+   tp = NormalizeDouble(tp, _Digits); sl = NormalizeDouble(sl, _Digits);
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0 || !MyPos() || StringFind(PositionGetString(POSITION_COMMENT), " G") < 0) continue;
+      double ctp = PositionGetDouble(POSITION_TP), csl = PositionGetDouble(POSITION_SL);
+      if((MathAbs(ctp - tp) > _Point * 0.5 || MathAbs(csl - sl) > _Point * 0.5) && TimeLocal() - gGridModT >= 5) trade.PositionModify(tk, sl, tp);
+     }
+   if(TimeLocal() - gGridModT >= 5) gGridModT = TimeLocal();
+   gGridState = StringFormat("%s basket %d/%d | avg %s | TP %s | SL %s | lots %.2f", side, n, N, DoubleToString(avg, _Digits),
+                             DoubleToString(tp, _Digits), sl > 0 ? DoubleToString(sl, _Digits) : "after stage " + IntegerToString(N), lots);
+  }
+
+//+------------------------------------------------------------------+
+//| Journal agent - every closed deal to Common\Files                |
+//+------------------------------------------------------------------+
+void Journal()
+  {
+   if(!InpJournal) return;
+   static datetime last = 0;
+   if(TimeCurrent() - last < 30) return;
+   last = TimeCurrent();
+   if(!HistorySelect(gStatFrom, TimeCurrent() + 60)) return;
+   double lastTk = GVG("JRN_LAST");
+   ulong  outs[]; long pids[];
+   for(int i = 0; i < HistoryDealsTotal(); i++)
+     {
+      ulong d = HistoryDealGetTicket(i);
+      if(d == 0 || (double)d <= lastTk) continue;
+      if(HistoryDealGetInteger(d, DEAL_MAGIC) != gMagic || HistoryDealGetString(d, DEAL_SYMBOL) != _Symbol) continue;
+      ENUM_DEAL_ENTRY en = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(d, DEAL_ENTRY);
+      if(en != DEAL_ENTRY_OUT && en != DEAL_ENTRY_OUT_BY) continue;
+      int k = ArraySize(outs); ArrayResize(outs, k + 1); ArrayResize(pids, k + 1);
+      outs[k] = d; pids[k] = HistoryDealGetInteger(d, DEAL_POSITION_ID);
+     }
+   if(ArraySize(outs) == 0) return;
+   // read the closing deals first (HistorySelectByPosition replaces the selection)
+   int m = ArraySize(outs);
+   string lineA[]; ArrayResize(lineA, m);
+   double maxTk = lastTk;
+   for(int k = 0; k < m; k++)
+     {
+      ulong d = outs[k];
+      lineA[k] = StringFormat("%s,%s,%s,%.2f,%.5f,%.2f", TimeToString((datetime)HistoryDealGetInteger(d, DEAL_TIME), TIME_DATE | TIME_MINUTES), _Symbol,
+                              (ENUM_DEAL_TYPE)HistoryDealGetInteger(d, DEAL_TYPE) == DEAL_TYPE_SELL ? "BUY" : "SELL",
+                              HistoryDealGetDouble(d, DEAL_VOLUME), HistoryDealGetDouble(d, DEAL_PRICE),
+                              HistoryDealGetDouble(d, DEAL_PROFIT) + HistoryDealGetDouble(d, DEAL_SWAP) + HistoryDealGetDouble(d, DEAL_COMMISSION));
+      if((double)d > maxTk) maxTk = (double)d;
+     }
+   string fn = InpJournalFile + "_" + _Symbol + ".csv";
+   bool isNew = !FileIsExist(fn, FILE_COMMON);
+   int h = FileOpen(fn, FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON | FILE_SHARE_READ);
+   if(h == INVALID_HANDLE) return;
+   FileSeek(h, 0, SEEK_END);
+   if(isNew) FileWriteString(h, "close_time,symbol,side,volume,exit_price,profit,strategy_tag,entry_time,entry_price,mode_now,agents_now\r\n");
+   for(int k = 0; k < m; k++)
+     {
+      string tag = "-", et = "-"; double ep = 0;
+      if(HistorySelectByPosition(pids[k]))
+         for(int j = 0; j < HistoryDealsTotal(); j++)
+           {
+            ulong d = HistoryDealGetTicket(j);
+            if((ENUM_DEAL_ENTRY)HistoryDealGetInteger(d, DEAL_ENTRY) != DEAL_ENTRY_IN) continue;
+            string c = HistoryDealGetString(d, DEAL_COMMENT);
+            tag = StringLen(c) > StringLen(InpComment) ? StringSubstr(c, StringLen(InpComment) + 1) : c;
+            et = TimeToString((datetime)HistoryDealGetInteger(d, DEAL_TIME), TIME_DATE | TIME_MINUTES);
+            ep = HistoryDealGetDouble(d, DEAL_PRICE);
+            break;
+           }
+      string ag = gAgents; StringReplace(ag, ",", ";");
+      FileWriteString(h, lineA[k] + StringFormat(",%s,%s,%.5f,%s,%s\r\n", tag, et, ep, gMode, ag));
+     }
+   FileClose(h);
+   GVS("JRN_LAST", maxTk);
+  }
+
 //+------------------------------------------------------------------+
 //| Manage open trades                                               |
 //+------------------------------------------------------------------+
@@ -838,6 +1067,7 @@ void Manage()
               }
            }
         }
+   ManageGrid();
    // range time stop
    if(InpRangeHoldMin > 0)
       for(int i = PositionsTotal() - 1; i >= 0; i--)
@@ -909,6 +1139,24 @@ void DrawLines()
          HL(k + "_BE", op, InpBEClr, 3, STYLE_SOLID, k + " entry / BE");
          HL(k + "_SL", sl, clrRed, 2, STYLE_SOLID, k + " SL");
         }
+   DrawGridLines();
+  }
+
+void DrawGridLines()
+  {
+   int s; double lastPx, avg, lots;
+   int n = GridInfo(s, lastPx, avg, lots);
+   double tp = 0, sl = 0, nx = 0;
+   if(n > 0)
+     {
+      int N = (int)GVG("G_N");
+      tp = (n == 1) ? GVG("G_TP1") : avg + s * GVG("G_TPD");
+      if(n >= N) sl = lastPx - s * GVG("G_SLD"); else nx = lastPx - s * GVG("G_GAP");
+     }
+   HL("G_TP", tp, s == 1 ? InpBuyTPClr : InpSellTPClr, 4, STYLE_SOLID, "GRID basket TP");
+   HL("G_AVG", n > 1 ? avg : 0, InpBEClr, 3, STYLE_SOLID, "GRID average (BE)");
+   HL("G_NEXT", nx, InpRangeClr, 1, STYLE_DASH, "GRID next stage");
+   HL("G_SL", sl, clrRed, 3, STYLE_SOLID, "GRID last-stage SL");
   }
 
 void DrawDashboard()
@@ -917,15 +1165,17 @@ void DrawDashboard()
    static datetime last = 0;
    if(TimeLocal() == last) return;
    last = TimeLocal();
-   DashBG(14, 680);
-   Lbl(0, StringFormat("SRK AI EXECUTOR  |  %s  |  magic %I64d  |  trades what the VPS brain decides", _Symbol, gMagic), clrGold);
+   DashBG(16, 700);
+   Lbl(0, StringFormat("SRK AI EXECUTOR v2  |  %s  |  magic %I64d  |  trades what the VPS brain decides", _Symbol, gMagic), clrGold);
    Lbl(1, "Brain: " + gBrainState, gFresh ? clrAqua : clrOrange);
-   color mc = gMode == "TREND" ? clrLime : (gMode == "RANGE" ? clrAqua : clrSilver);
+   color mc = StringFind(gMode, "TREND") >= 0 ? clrLime : (gMode == "RANGE" ? clrAqua : clrSilver);
    Lbl(2, StringFormat("Mode %s | buy %s sell %s | risk %.2fx", gMode, gBuyOK ? "ON" : "off", gSellOK ? "ON" : "off", gRisk), mc);
    Lbl(3, StringFormat("%.88s", gNote), clrWhite);
    string os = "";
    for(int k = 0; k < ArraySize(gOrd); k++)
       os += StringFormat("%s %s %s @%s  ", gOrd[k].strat == "T" ? "TREND" : "RANGE", gOrd[k].side, gOrd[k].type, DoubleToString(gOrd[k].price, _Digits));
+   for(int k = 0; k < ArraySize(gGrid); k++)
+      os += StringFormat("GRID %s seed  ", gGrid[k].side);
    Lbl(4, "Brain orders: " + (os == "" ? "none" : os), os == "" ? clrSilver : clrYellow);
    string ps = "";
    for(int i = PositionsTotal() - 1; i >= 0; i--)
@@ -941,7 +1191,10 @@ void DrawDashboard()
    Lbl(8, StringFormat("Risk: %s | trend %.2f%% range %.2f%% | daily stop %s | DD lock %s", gSeedState, InpRiskTrendPct, InpRiskRangePct,
        gDayStop ? "ACTIVE" : "ok", gDDLock ? "LOCKED" : "ok"), (gDayStop || gDDLock) ? clrOrange : clrSilver);
    Lbl(9, "Last: " + gLastSignal, clrSilver);
-   DashCommonRows(10);
+   Lbl(10, StringFormat("Agents: %.96s", gAgents), clrWhite);
+   Lbl(11, "Grid: " + gGridState + StringFormat(" | worst %.1f%% eq | max %d stages | journal %s", InpGridWorstPct, InpGridMaxStages, InpJournal ? "ON" : "off"),
+       GridCount() > 0 ? clrAqua : clrSilver);
+   DashCommonRows(12);
   }
 //+------------------------------------------------------------------+
 //| Events                                                           |
@@ -985,6 +1238,7 @@ void Cycle()
    if(TimeLocal() - gLastRead >= MathMax(2, InpReadSec)) { gLastRead = TimeLocal(); ReadBrain(); Execute(); }
    Manage();
    UpdateStats();
+   Journal();
    DrawLines();
    DrawDashboard();
   }

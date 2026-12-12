@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-SRK Live AI - VPS brain. Every minute: reads candles straight from MT5, analyses the market
+SRK Live AI - VPS brain v2 (multi-agent). Every minute: reads candles straight from MT5, analyses the market
 (srk_brain.py) and writes into <MT5 Common>\\Files :
   srk_orders.csv    -> trade orders for SRK_AI_Executor_EA (entry / SL / TP / trail / close)
   srk_signals.json  -> mode TREND / RANGE / PAUSE for SRK Trend Core / Range Core EAs
+  srk_decisions.csv -> journal of every decision change (agents, orders) for later review / ML
+v2: TREND -> single breakout trade + trailing runner; RANGE -> LINEAR 4-stage grid (GRID lines).
 
 Setup (once):  pip install MetaTrader5 pandas numpy
 Run:           python srk_ai_live.py          (or double-click start_srk_ai.bat)
@@ -43,6 +45,18 @@ def write_atomic(path, text):
         f.write(text)
     os.replace(tmp, path)
 
+def log_decision(path, now_utc, sym, d):
+    new = not os.path.exists(path)
+    try:
+        with open(path, "a", encoding="ascii", errors="replace") as f:
+            if new:
+                f.write("time_utc,symbol,mode,risk,orders,grids,agents,why\n")
+            o = ";".join(f"{x['strat']}{x['side']}@{x['price']:.2f}" for x in d["orders"])
+            g = ";".join(f"G{x['side']}tp{x['tp1']:.2f}" for x in d["grids"])
+            f.write(f"{now_utc:%Y-%m-%d %H:%M},{sym},{d['mode']},{d['risk']},{o},{g},{clean(d['agents'])},{clean(d['why'])}\n")
+    except OSError as e:
+        print("decision log:", e)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gold"); ap.add_argument("--btc")
@@ -56,7 +70,9 @@ def main():
     folder = os.path.join(mt5.terminal_info().commondata_path, "Files")
     os.makedirs(folder, exist_ok=True)
     f_sig = os.path.join(folder, "srk_signals.json"); f_ord = os.path.join(folder, "srk_orders.csv")
-    print(f"SRK Live AI brain started | gold={gold} btc={btc} | every {a.every}s\n{f_ord}\n{f_sig}")
+    f_dec = os.path.join(folder, "srk_decisions.csv")
+    last_dec = {}
+    print(f"SRK Live AI brain v2 (multi-agent) started | gold={gold} btc={btc} | every {a.every}s\n{f_ord}\n{f_sig}")
 
     while True:
         try:
@@ -76,7 +92,7 @@ def main():
                     h1 = closed_rates(sym, mt5.TIMEFRAME_H1, 600)
                     h4 = closed_rates(sym, mt5.TIMEFRAME_H4, 400)
                     m15 = closed_rates(sym, mt5.TIMEFRAME_M15, 300)
-                    d = brain.analyse(h1, h4, m15, tick.bid, tick.ask)
+                    d = brain.analyse_v2(h1, h4, m15, tick.bid, tick.ask, "GOLD" if key == "XAUUSD" else "BTC")
                     sig[key] = dict(mode=d["mode"], buy=d["buy"], sell=d["sell"], risk=d["risk"], note=d["note"], symbol=sym)
                     lines.append(f"MODE,{sym},{d['mode']},{d['buy']},{d['sell']},{d['risk']},{clean(d['note'])} | {clean(d['why'])}")
                     for o in d["orders"]:
@@ -86,11 +102,22 @@ def main():
                         lines.append(",".join(["ORDER", sym, oid, o["strat"], o["side"], o["type"],
                                                f"{o['price']:.{dg}f}", f"{o['sl']:.{dg}f}", f"{o['tp1']:.{dg}f}",
                                                f"{o['tp2']:.{dg}f}", str(valid)]))
+                    gsec = 15 * 60 if d["grid_tf"] == "M15" else 3600
+                    for g in d["grids"]:
+                        gid = f"G{g['side'][0]}{g['bar']}"
+                        lines.append(",".join(["GRID", sym, gid, g["side"], f"{g['tp1']:.{dg}f}", f"{g['gap']:.{dg}f}",
+                                               f"{g['tpd']:.{dg}f}", f"{g['sld']:.{dg}f}", str(g["stages"]),
+                                               ";".join(str(x) for x in g["lots"]), str(g["bar"] + 2 * gsec)]))
+                    lines.append(f"AGENTS,{sym},{clean(d['agents'])}")
+                    key_now = (d["mode"], tuple(o["bar"] for o in d["orders"]), tuple(g["bar"] for g in d["grids"]))
+                    if last_dec.get(sym) != key_now:
+                        last_dec[sym] = key_now
+                        log_decision(f_dec, now_utc, sym, d)
                     lines.append(f"TRAIL,{sym},T,BUY,{d['trail']['T_BUY']:.{dg}f}")
                     lines.append(f"TRAIL,{sym},T,SELL,{d['trail']['T_SELL']:.{dg}f}")
                     for c in d["close"]:
                         lines.append(f"CLOSE,{sym},{c}")
-                    shown.append(f"{sym} {d['mode']}" + (f" +{len(d['orders'])} order" if d["orders"] else "") + f" ({d['why']})")
+                    shown.append(f"{sym} {d['mode']}" + (f" +{len(d['orders'])} order" if d["orders"] else "") + (" +GRID " + d["grids"][0]["side"] if d["grids"] else "") + f" ({d['why']})")
                 except Exception as e:
                     print(f"{key}: {e}")
             write_atomic(f_ord, "\n".join(lines) + "\n")
