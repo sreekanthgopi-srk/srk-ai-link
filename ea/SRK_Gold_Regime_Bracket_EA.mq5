@@ -21,9 +21,10 @@
 //|  backtest with real ticks and demo before live.                  |
 //|  v1.01: faster tester - daily P/L history only after deals, news |
 //|  window cached 10 s, range recalculated once per candle.         |
+//|  v1.02: grid ON + InpGridNoSL -> bracket trades open without SL. |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.01"
+#property version   "1.02"
 #property description "SRK Gold Regime Bracket: breakout / range-fade brackets with Range-Trend-News-Rollover regimes, spread compensation and guards, OCO, expiry, daily loss guard. 10 dashboard styles."
 #property description "Backtest: Modelling = Every tick based on real ticks (M1 or M5)."
 #include <Trade\Trade.mqh>
@@ -113,6 +114,7 @@ input string InpComment        = "SRKRB"; // Order comment
 
 input group "===== Grid add-on (standard, OFF by default) ====="
 input bool   InpUseGrid        = false;   // Add legs when a bracket trade goes against you
+input bool   InpGridNoSL       = true;    // Grid ON: open bracket trades WITHOUT SL (basket TP + hard SL + daily loss guard protect)
 input ENUM_GLOT InpGridLotMode = GL_LINEAR; // Lot mode: Linear / Martingale / Fibonacci / Lin+Marti / Lin+Fib / Fixed
 input int    InpGridGapPts     = 300;     // Gap between legs (points)
 input int    InpGridMaxLegs    = 4;       // Max legs per side (incl. first)
@@ -120,7 +122,7 @@ input double InpGridLotInc     = 0.01;    // Linear increase per leg
 input double InpGridMult       = 1.5;     // Martingale multiplier
 input int    InpGridLinLegs    = 3;       // Linear legs before Marti/Fib switch
 input int    InpGridTPPts      = 150;     // Basket TP from average (points)
-input int    InpGridHardSLPts  = 300;     // Hard SL beyond the last leg when max legs reached (points, 0 = off)
+input int    InpGridHardSLPts  = 300;     // Hard SL beyond the last leg when max legs reached (points, 0 = off) - keep ON when no SL
 input bool   InpPairClose      = false;   // Floating-loss pair close (best + worst leg)
 input double InpPairProfit     = 1.0;     // Pair close when best + worst >= $
 
@@ -998,6 +1000,9 @@ bool EntryAllowed(bool isBuy, string &why)
    why = "OK"; return true;
   }
 
+// v1.02: grid ON + "no SL" -> bracket trades open without SL (basket TP / hard SL / daily guard manage risk)
+double GSL(double sl) { return (InpUseGrid && InpGridNoSL) ? 0.0 : sl; }
+
 void PlaceBracket()
   {
    if(gRegime == RG_IDLE || gRegime == RG_ROLLOVER) return;
@@ -1046,14 +1051,14 @@ void PlaceBracket()
       double sellPx = (gRegime == RG_NEWS) ? bid - gRP.off : lo - gRP.off;            // Bid trigger
       buyPx  = MathMax(buyPx, ask + MathMax(minDist, stopLvl + _Point));
       sellPx = MathMin(sellPx, bid - MathMax(minDist, stopLvl + _Point));
-      if(okB) { double lot = LotFor(slDist); if(lot > 0 && PlacePending(ORDER_TYPE_BUY_STOP, lot, buyPx, buyPx - slDist, buyPx + tpDist, gRP.expiryMin, InpComment + " B" + tag)) placed++; }
-      if(okS) { double lot = LotFor(slDist); if(lot > 0 && PlacePending(ORDER_TYPE_SELL_STOP, lot, sellPx, sellPx + slDist, sellPx - tpDist, gRP.expiryMin, InpComment + " S" + tag)) placed++; }
+      if(okB) { double lot = LotFor(slDist); if(lot > 0 && PlacePending(ORDER_TYPE_BUY_STOP, lot, buyPx, GSL(buyPx - slDist), buyPx + tpDist, gRP.expiryMin, InpComment + " B" + tag)) placed++; }
+      if(okS) { double lot = LotFor(slDist); if(lot > 0 && PlacePending(ORDER_TYPE_SELL_STOP, lot, sellPx, GSL(sellPx + slDist), sellPx - tpDist, gRP.expiryMin, InpComment + " S" + tag)) placed++; }
      }
    else
      {
       double buyPx = lo + spr, sellPx = hi;                                          // limits at the range edges (buy compensated)
-      if(okB && buyPx <= ask - MathMax(minDist, stopLvl + _Point)) { double lot = LotFor(slDist); if(lot > 0 && PlacePending(ORDER_TYPE_BUY_LIMIT, lot, buyPx, buyPx - slDist, buyPx + tpDist, gRP.expiryMin, InpComment + " B" + tag)) placed++; }
-      if(okS && sellPx >= bid + MathMax(minDist, stopLvl + _Point)) { double lot = LotFor(slDist); if(lot > 0 && PlacePending(ORDER_TYPE_SELL_LIMIT, lot, sellPx, sellPx + slDist, sellPx - tpDist, gRP.expiryMin, InpComment + " S" + tag)) placed++; }
+      if(okB && buyPx <= ask - MathMax(minDist, stopLvl + _Point)) { double lot = LotFor(slDist); if(lot > 0 && PlacePending(ORDER_TYPE_BUY_LIMIT, lot, buyPx, GSL(buyPx - slDist), buyPx + tpDist, gRP.expiryMin, InpComment + " B" + tag)) placed++; }
+      if(okS && sellPx >= bid + MathMax(minDist, stopLvl + _Point)) { double lot = LotFor(slDist); if(lot > 0 && PlacePending(ORDER_TYPE_SELL_LIMIT, lot, sellPx, GSL(sellPx + slDist), sellPx - tpDist, gRP.expiryMin, InpComment + " S" + tag)) placed++; }
       if(placed == 0) gBlock = "range too narrow for limits (price too close to edges)";
      }
    if(placed > 0)
@@ -1342,7 +1347,7 @@ void DrawDashboard()
    ulong bt, st; double bp, spx; CountPend(bt, st, bp, spx);
    TLbl(4, StringFormat("%sbuy %s%ssell %s%sexpiry %d min%slast block: %s", U("Bracket: "), bp > 0 ? DoubleToString(bp, _Digits) : "-", sp, spx > 0 ? DoubleToString(spx, _Digits) : "-", sp, gRP.expiryMin, sp, gBlock), (bp > 0 || spx > 0) ? TH.accent : TH.dim);
    int b, s; double pl; int np = CountPos(b, s, pl);
-   TLbl(5, StringFormat("%s%d / %d (buy %d, sell %d)%sP/L %.2f%sgrid %s", U("Positions: "), np, MaxOpenPositions, b, s, sp, pl, sp, InpUseGrid ? "ON" : "off"), np > 0 ? (pl >= 0 ? TH.good : TH.bad) : TH.dim);
+   TLbl(5, StringFormat("%s%d / %d (buy %d, sell %d)%sP/L %.2f%sgrid %s", U("Positions: "), np, MaxOpenPositions, b, s, sp, pl, sp, InpUseGrid ? (InpGridNoSL ? "ON (no SL)" : "ON") : "off"), np > 0 ? (pl >= 0 ? TH.good : TH.bad) : TH.dim);
    string nw = "none upcoming (" + IntegerToString(ArraySize(gNT)) + " loaded)";
    if(gNextNewsT > 0) nw = gNextNewsTitle + " in " + Countdown((int)(gNextNewsT - TimeCurrent()));
    TLbl(6, U("Next USD news: ") + nw + sp + "mode " + (NewsMode == MODE_FREEZE ? "FREEZE" : "WIDE BRACKET") + sp + StringFormat("-%d/+%d min", News_MinsBefore, News_MinsAfter), gRegime == RG_NEWS ? TH.warn : TH.text);
