@@ -19,9 +19,11 @@
 //|  - SRK standard add-ons + 10 dashboard styles (THEME button).    |
 //|  NOTE: plain M1 gold brackets tested weak in SRK tests (2026);   |
 //|  backtest with real ticks and demo before live.                  |
+//|  v1.01: faster tester - daily P/L history only after deals, news |
+//|  window cached 10 s, range recalculated once per candle.         |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.00"
+#property version   "1.01"
 #property description "SRK Gold Regime Bracket: breakout / range-fade brackets with Range-Trend-News-Rollover regimes, spread compensation and guards, OCO, expiry, daily loss guard. 10 dashboard styles."
 #property description "Backtest: Modelling = Every tick based on real ticks (M1 or M5)."
 #include <Trade\Trade.mqh>
@@ -819,7 +821,18 @@ RParams gRP;
 double SpreadPrice() { return SymbolInfoDouble(_Symbol, SYMBOL_ASK) - SymbolInfoDouble(_Symbol, SYMBOL_BID); }
 
 // is now inside a news window? sets the release time used
+datetime gNewsWinCheck = 0, gNewsWinRel = 0;
+bool     gNewsWinIn = false;
 bool InNewsWindow(datetime now, datetime &rel)
+  {
+   if(gNewsWinCheck != 0 && now - gNewsWinCheck < 10 && now >= gNewsWinCheck) { rel = gNewsWinRel; return gNewsWinIn; }  // v1.01: 10 s cache
+   gNewsWinCheck = now;
+   gNewsWinIn = InNewsWindowScan(now, gNewsWinRel);
+   rel = gNewsWinRel;
+   return gNewsWinIn;
+  }
+
+bool InNewsWindowScan(datetime now, datetime &rel)
   {
    rel = 0;
    for(int i = 0; i < ArraySize(gNT); i++)
@@ -1006,9 +1019,15 @@ void PlaceBracket()
    if(gRegime == RG_NEWS) { hi = ask; lo = bid; }
    else if(InpRangeSrc == RANGE_HIGHLOW)
      {
-      double h[], l[];
-      if(CopyHigh(_Symbol, InpRangeTF, 1, InpRangeBars, h) < InpRangeBars || CopyLow(_Symbol, InpRangeTF, 1, InpRangeBars, l) < InpRangeBars) { gBlock = "range data loading"; return; }
-      hi = h[ArrayMaximum(h)]; lo = l[ArrayMinimum(l)];
+      static datetime rBar = 0; static double rHi = 0, rLo = 0;       // v1.01: range recalculated once per candle
+      datetime cb = iTime(_Symbol, InpRangeTF, 0);
+      if(cb != rBar || rHi <= 0)
+        {
+         double h[], l[];
+         if(CopyHigh(_Symbol, InpRangeTF, 1, InpRangeBars, h) < InpRangeBars || CopyLow(_Symbol, InpRangeTF, 1, InpRangeBars, l) < InpRangeBars) { gBlock = "range data loading"; return; }
+         rHi = h[ArrayMaximum(h)]; rLo = l[ArrayMinimum(l)]; rBar = cb;
+        }
+      hi = rHi; lo = rLo;
      }
    else
      {
@@ -1146,11 +1165,10 @@ void GridSide(int side)
 //+------------------------------------------------------------------+
 //| Daily loss guard (realized + floating, this EA)                  |
 //+------------------------------------------------------------------+
-void DailyGuard()
+bool   gHistDirty = true;
+double gDayReal = 0;
+double DayRealized()
   {
-   MqlDateTime d; TimeToStruct(TimeCurrent(), d); d.hour = 0; d.min = 0; d.sec = 0;
-   datetime day = StructToTime(d);
-   if(day != gDayKey) { gDayKey = day; gDayBal = AccountInfoDouble(ACCOUNT_BALANCE); if(gHalted && gHaltDay != day) { gHalted = false; Print("New server day - trading resumed"); } }
    double real = 0;
    if(HistorySelect(gDayKey, TimeCurrent() + 60))
       for(int i = HistoryDealsTotal() - 1; i >= 0; i--)
@@ -1159,8 +1177,21 @@ void DailyGuard()
          if(t == 0 || HistoryDealGetInteger(t, DEAL_MAGIC) != MagicNumber || HistoryDealGetString(t, DEAL_SYMBOL) != _Symbol) continue;
          real += HistoryDealGetDouble(t, DEAL_PROFIT) + HistoryDealGetDouble(t, DEAL_SWAP) + HistoryDealGetDouble(t, DEAL_COMMISSION);
         }
+   return real;
+  }
+
+void DailyGuard()
+  {
+   MqlDateTime d; TimeToStruct(TimeCurrent(), d); d.hour = 0; d.min = 0; d.sec = 0;
+   datetime day = StructToTime(d);
+   if(day != gDayKey) { gDayKey = day; gDayBal = AccountInfoDouble(ACCOUNT_BALANCE); gHistDirty = true; if(gHalted && gHaltDay != day) { gHalted = false; Print("New server day - trading resumed"); } }
+   if(gHistDirty)                                                  // v1.01: re-read history only after a deal
+     {
+      gHistDirty = false;
+      gDayReal = DayRealized();
+     }
    int b, s; double fl; CountPos(b, s, fl);
-   gDayPnL = real + fl;
+   gDayPnL = gDayReal + fl;
    if(gHalted) return;
    bool hitUsd = MaxDailyLoss_USD > 0 && gDayPnL <= -MaxDailyLoss_USD;
    bool hitPct = MaxDailyLoss_Pct > 0 && gDayBal > 0 && gDayPnL <= -gDayBal * MaxDailyLoss_Pct / 100.0;
@@ -1399,6 +1430,11 @@ void OnTimer()
    if(TimeCurrent() - lastOff > 3600) { UpdateGMTOffset(); lastOff = TimeCurrent(); }
    UpdateNews(TimeCurrent());
    DrawDashboard();
+  }
+
+void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &req, const MqlTradeResult &res)
+  {
+   if(trans.type == TRADE_TRANSACTION_DEAL_ADD) gHistDirty = true;   // v1.01: refresh daily P/L only after a deal
   }
 
 void OnTick()
