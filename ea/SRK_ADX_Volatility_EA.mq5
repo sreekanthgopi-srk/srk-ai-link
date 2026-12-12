@@ -13,7 +13,7 @@
 //|   both halves profitable. M1 version tested and REJECTED.         |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.00"
+#property version   "1.01"
 #property description "SRK ADX Volatility EA: ADX + Choppiness + ATR volatility trend bot (H4 default). Standard add-ons included."
 
 #include <Trade\Trade.mqh>
@@ -635,6 +635,7 @@ void TryEntry(int sig)
 
 void Manage()
   {
+   if(PositionsTotal() == 0) return;                  // fast exit on most ticks
    int dir; ulong tk;
    if(OpenCount(dir, tk) == 0 || !PositionSelectByTicket(tk)) return;
    datetime ot = (datetime)PositionGetInteger(POSITION_TIME);
@@ -668,7 +669,7 @@ void EquityGuard()
 void UpdateStats()
   {
    static datetime last = 0;
-   if(TimeCurrent() - last < 30) return;
+   if(TimeCurrent() - last < (gTester ? 3600 : 30)) return;
    last = TimeCurrent();
    if(!HistorySelect(TimeCurrent() - 90 * 86400, TimeCurrent() + 60)) return;
    gDeals = 0; gWins = 0; gNet = 0;
@@ -698,10 +699,11 @@ string Tick(bool ok) { return ok ? "OK" : "--"; }
 
 void DrawDashboard()
   {
-   if(!InpShowDash) return;
+   if(!InpShowDash || !gDraw) return;                 // tester without visual mode: no dashboard (speed)
    static datetime last = 0;
-   if(TimeLocal() == last && !gTester) return;
-   last = TimeLocal();
+   datetime now = gTester ? TimeCurrent() : TimeLocal();
+   if(now - last < (gTester ? 60 : 1)) return;        // tester visual: redraw once per simulated minute
+   last = now;
    DashBG(14, 640);
    Lbl(0, StringFormat("SRK ADX VOLATILITY EA  |  %s %s  |  magic %I64d", _Symbol, EnumToString(InpTF), gMagic), clrGold);
    Lbl(1, StringFormat("[%s] ADX %.1f >= %.0f    [%s] rising (was %.1f)    [%s] CHOP %.1f <= %.0f", Tick(okADX), cADX, InpADXMin,
@@ -769,7 +771,7 @@ void Cycle()
    datetime now = TimeCurrent();
    if(InpUseNews && !gTester && now - gLastNewsLoad > 3600) LoadNewsLive();
    if(InpUseNews) UpdateNews(now);
-   EquityGuard();
+   if(InpEquityStopPct > 0) EquityGuard();
    Manage();
    datetime bt = iTime(_Symbol, InpTF, 0);
    if(bt != gLastBar && bt > 0)
