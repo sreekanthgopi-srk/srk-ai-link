@@ -4,7 +4,7 @@
 //|  - Breakout mode: Buy Stop above range high + offset + spread,   |
 //|    Sell Stop below range low - offset.  Range-Fade mode: Buy     |
 //|    Limit at range low (+spread), Sell Limit at range high.       |
-//|  - Range = last N candles high/low, or ATR channel.              |
+//|  - Range = previous candle high/low, last N candles, or ATR chan. |
 //|  - OCO toggle (off needs a HEDGING account - checked at start).  |
 //|  - 4-regime state machine every tick (server time inputs):       |
 //|    A RANGE  (Asia)        tight fixed offset/SL/TP, expiry 15m   |
@@ -22,9 +22,11 @@
 //|  v1.01: faster tester - daily P/L history only after deals, news |
 //|  window cached 10 s, range recalculated once per candle.         |
 //|  v1.02: grid ON + InpGridNoSL -> bracket trades open without SL. |
+//|  v1.03: range source PREVIOUS CANDLE high/low (default), bracket |
+//|  moves to every new candle until a leg fills.                    |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.02"
+#property version   "1.03"
 #property description "SRK Gold Regime Bracket: breakout / range-fade brackets with Range-Trend-News-Rollover regimes, spread compensation and guards, OCO, expiry, daily loss guard. 10 dashboard styles."
 #property description "Backtest: Modelling = Every tick based on real ticks (M1 or M5)."
 #include <Trade\Trade.mqh>
@@ -32,7 +34,7 @@ enum ENUM_LOTMODE { LOT_RISK = 0, LOT_FIXED = 1 };
 enum ENUM_GMT_MODE { GMT_AUTO = 0, GMT_MANUAL = 1 };
 enum ENUM_OVERLAP { OVL_HIGHEST = 0, OVL_LOWEST = 1 };
 enum ENUM_BRK_MODE   { MODE_BREAKOUT = 0, MODE_RANGE_FADE = 1 };
-enum ENUM_RANGE_SRC  { RANGE_HIGHLOW = 0, RANGE_ATR_CHANNEL = 1 };
+enum ENUM_RANGE_SRC  { RANGE_HIGHLOW = 0, RANGE_ATR_CHANNEL = 1, RANGE_PREV_CANDLE = 2 };
 enum ENUM_NEWS_MODE  { MODE_FREEZE = 0, MODE_WIDE_BRACKET = 1 };
 enum ENUM_RB_LOT     { RB_FIXED = 0, RB_RISK = 1 };
 enum ENUM_GLOT       { GL_LINEAR = 0, GL_MARTI = 1, GL_FIB = 2, GL_LIN_MARTI = 3, GL_LIN_FIB = 4, GL_FIXED = 5 };
@@ -40,9 +42,10 @@ enum ENUM_THEME      { TH_MIDNIGHT = 0, TH_OCEAN = 1, TH_FOREST = 2, TH_SUNSET =
 
 input group "===== Bracket Execution ====="
 input ENUM_BRK_MODE  InpMode       = MODE_BREAKOUT;  // Mode: Breakout (stops) / Range-Fade (limits)
-input ENUM_RANGE_SRC InpRangeSrc   = RANGE_HIGHLOW;  // Range source: consolidation high/low or ATR channel
-input ENUM_TIMEFRAMES InpRangeTF   = PERIOD_CURRENT; // Range timeframe (chart M1 / M5)
+input ENUM_RANGE_SRC InpRangeSrc   = RANGE_PREV_CANDLE; // Range source: previous candle high/low, consolidation high/low or ATR channel
+input ENUM_TIMEFRAMES InpRangeTF   = PERIOD_CURRENT; // Range / previous candle timeframe (chart M1 / M5)
 input int    InpRangeBars          = 20;    // Consolidation range: last N closed candles
+input bool   InpPrevCandleRefresh  = true;  // Previous candle: move the untriggered bracket to each new candle
 input double InpChannelATR         = 1.0;   // ATR channel: half-width x ATR(M5) around last close
 input bool   Enable_OCO            = true;  // OCO: delete the opposite pending when one leg fills
 input bool   InpUseBuys            = true;  // Allow buy leg
@@ -1022,15 +1025,16 @@ void PlaceBracket()
    // range
    double hi = 0, lo = 0;
    if(gRegime == RG_NEWS) { hi = ask; lo = bid; }
-   else if(InpRangeSrc == RANGE_HIGHLOW)
+   else if(InpRangeSrc == RANGE_HIGHLOW || InpRangeSrc == RANGE_PREV_CANDLE)
      {
-      static datetime rBar = 0; static double rHi = 0, rLo = 0;       // v1.01: range recalculated once per candle
+      int nb = (InpRangeSrc == RANGE_PREV_CANDLE) ? 1 : InpRangeBars;   // v1.03: previous candle = bar 1 only
+      static datetime rBar = 0; static double rHi = 0, rLo = 0; static int rSrc = -1;       // v1.01: range recalculated once per candle
       datetime cb = iTime(_Symbol, InpRangeTF, 0);
-      if(cb != rBar || rHi <= 0)
+      if(cb != rBar || rHi <= 0 || rSrc != (int)InpRangeSrc)
         {
          double h[], l[];
-         if(CopyHigh(_Symbol, InpRangeTF, 1, InpRangeBars, h) < InpRangeBars || CopyLow(_Symbol, InpRangeTF, 1, InpRangeBars, l) < InpRangeBars) { gBlock = "range data loading"; return; }
-         rHi = h[ArrayMaximum(h)]; rLo = l[ArrayMinimum(l)]; rBar = cb;
+         if(CopyHigh(_Symbol, InpRangeTF, 1, nb, h) < nb || CopyLow(_Symbol, InpRangeTF, 1, nb, l) < nb) { gBlock = "range data loading"; return; }
+         rHi = h[ArrayMaximum(h)]; rLo = l[ArrayMinimum(l)]; rBar = cb; rSrc = (int)InpRangeSrc;
         }
       hi = rHi; lo = rLo;
      }
@@ -1067,6 +1071,22 @@ void PlaceBracket()
                                  DoubleToString(lo, _Digits), DoubleToString(hi, _Digits), minDist / gPt, slDist / gPt, tpDist / gPt, gRP.expiryMin);
       gBlock = "OK"; Print(gLastSignal);
      }
+  }
+
+// v1.03: previous-candle bracket follows each new candle while nothing has filled
+void PrevCandleRefresh()
+  {
+   if(InpRangeSrc != RANGE_PREV_CANDLE || !InpPrevCandleRefresh) return;
+   static datetime lastBar = 0;
+   datetime cb = iTime(_Symbol, InpRangeTF, 0);
+   if(cb == lastBar) return;
+   bool first = (lastBar == 0);
+   lastBar = cb;
+   if(first || gRegime == RG_NEWS) return;                  // news bracket is anchored to Bid/Ask, not the candle
+   int b, s; double pl;
+   if(gOCO && CountPos(b, s, pl) > 0) return;               // a leg filled - OCO handles the rest
+   ulong bt, st; double bp, sp;
+   if(CountPend(bt, st, bp, sp) > 0) DeleteAllPend("new candle - bracket moves to the previous candle high/low");
   }
 
 void OCOCheck()
@@ -1456,6 +1476,7 @@ void OnTick()
    UpdateMarket();
    DailyGuard();
    RegimeTick();
+   PrevCandleRefresh();
    OCOCheck();
    ManualExpiry();
    ManageTrend();
