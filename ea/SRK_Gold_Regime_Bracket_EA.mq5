@@ -24,9 +24,11 @@
 //|  v1.02: grid ON + InpGridNoSL -> bracket trades open without SL. |
 //|  v1.03: range source PREVIOUS CANDLE high/low (default), bracket |
 //|  moves to every new candle until a leg fills.                    |
+//|  v1.04: GRID MODE default - no SL anywhere, grid legs + basket TP|
+//|  (hard SL 0, BE/trailing off). Daily loss guard still active.    |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.03"
+#property version   "1.04"
 #property description "SRK Gold Regime Bracket: breakout / range-fade brackets with Range-Trend-News-Rollover regimes, spread compensation and guards, OCO, expiry, daily loss guard. 10 dashboard styles."
 #property description "Backtest: Modelling = Every tick based on real ticks (M1 or M5)."
 #include <Trade\Trade.mqh>
@@ -115,8 +117,8 @@ input long   MagicNumber       = 2026121300; // Magic number
 input int    MaxSlippagePoints = 30;      // Max slippage (points)
 input string InpComment        = "SRKRB"; // Order comment
 
-input group "===== Grid add-on (standard, OFF by default) ====="
-input bool   InpUseGrid        = false;   // Add legs when a bracket trade goes against you
+input group "===== Grid mode (ON by default: no SL, grid + basket TP) ====="
+input bool   InpUseGrid        = true;    // GRID MODE: no SL, add legs when a bracket trade goes against you (false = normal SL mode)
 input bool   InpGridNoSL       = true;    // Grid ON: open bracket trades WITHOUT SL (basket TP + hard SL + daily loss guard protect)
 input ENUM_GLOT InpGridLotMode = GL_LINEAR; // Lot mode: Linear / Martingale / Fibonacci / Lin+Marti / Lin+Fib / Fixed
 input int    InpGridGapPts     = 300;     // Gap between legs (points)
@@ -125,7 +127,7 @@ input double InpGridLotInc     = 0.01;    // Linear increase per leg
 input double InpGridMult       = 1.5;     // Martingale multiplier
 input int    InpGridLinLegs    = 3;       // Linear legs before Marti/Fib switch
 input int    InpGridTPPts      = 150;     // Basket TP from average (points)
-input int    InpGridHardSLPts  = 300;     // Hard SL beyond the last leg when max legs reached (points, 0 = off) - keep ON when no SL
+input int    InpGridHardSLPts  = 0;       // Hard SL beyond the last leg when max legs reached (points, 0 = off = no SL at all)
 input bool   InpPairClose      = false;   // Floating-loss pair close (best + worst leg)
 input double InpPairProfit     = 1.0;     // Pair close when best + worst >= $
 
@@ -1100,6 +1102,7 @@ void OCOCheck()
 // Trend positions: break-even + ATR trailing (tag T in the comment)
 void ManageTrend()
   {
+   if(InpUseGrid && InpGridNoSL) return;     // v1.04: pure grid mode - no SL is ever set (BE / trailing off)
    if(gATR <= 0) return;
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID), ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double lvl = MathMax((double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL), (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL)) * _Point;
