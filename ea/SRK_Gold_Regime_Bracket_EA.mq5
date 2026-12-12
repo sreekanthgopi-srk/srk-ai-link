@@ -26,9 +26,11 @@
 //|  moves to every new candle until a leg fills.                    |
 //|  v1.04: GRID MODE default - no SL anywhere, grid legs + basket TP|
 //|  (hard SL 0, BE/trailing off). Daily loss guard still active.    |
+//|  v1.05: user settings built in (Lin+Marti 25, 100 legs, TP 300,  |
+//|  pair close 0.5, daily guard OFF) + basket profit in $ option.   |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.04"
+#property version   "1.05"
 #property description "SRK Gold Regime Bracket: breakout / range-fade brackets with Range-Trend-News-Rollover regimes, spread compensation and guards, OCO, expiry, daily loss guard. 10 dashboard styles."
 #property description "Backtest: Modelling = Every tick based on real ticks (M1 or M5)."
 #include <Trade\Trade.mqh>
@@ -110,8 +112,8 @@ input ENUM_RB_LOT InpLotMode   = RB_FIXED; // Lot mode
 input double FixedLot          = 0.01;    // Fixed lot
 input double RiskPercent       = 1.0;     // Risk % of balance (risk mode, from SL)
 input double InpMaxLot         = 5.0;     // Max lot per order
-input double MaxDailyLoss_USD  = 20.0;    // Daily loss guard $ (realized + floating, 0 = off)
-input double MaxDailyLoss_Pct  = 3.0;     // Daily loss guard % of day-start balance (0 = off)
+input double MaxDailyLoss_USD  = 0;       // Daily loss guard $ (realized + floating, 0 = off)
+input double MaxDailyLoss_Pct  = 0;       // Daily loss guard % of day-start balance (0 = off)
 input int    MaxOpenPositions  = 2;       // Max open bracket positions
 input long   MagicNumber       = 2026121300; // Magic number
 input int    MaxSlippagePoints = 30;      // Max slippage (points)
@@ -120,16 +122,17 @@ input string InpComment        = "SRKRB"; // Order comment
 input group "===== Grid mode (ON by default: no SL, grid + basket TP) ====="
 input bool   InpUseGrid        = true;    // GRID MODE: no SL, add legs when a bracket trade goes against you (false = normal SL mode)
 input bool   InpGridNoSL       = true;    // Grid ON: open bracket trades WITHOUT SL (basket TP + hard SL + daily loss guard protect)
-input ENUM_GLOT InpGridLotMode = GL_LINEAR; // Lot mode: Linear / Martingale / Fibonacci / Lin+Marti / Lin+Fib / Fixed
+input ENUM_GLOT InpGridLotMode = GL_LIN_MARTI; // Lot mode: Linear / Martingale / Fibonacci / Lin+Marti / Lin+Fib / Fixed
 input int    InpGridGapPts     = 300;     // Gap between legs (points)
-input int    InpGridMaxLegs    = 4;       // Max legs per side (incl. first)
+input int    InpGridMaxLegs    = 100;     // Max legs per side (incl. first)
 input double InpGridLotInc     = 0.01;    // Linear increase per leg
 input double InpGridMult       = 1.5;     // Martingale multiplier
-input int    InpGridLinLegs    = 3;       // Linear legs before Marti/Fib switch
-input int    InpGridTPPts      = 150;     // Basket TP from average (points)
+input int    InpGridLinLegs    = 25;      // Linear legs before Marti/Fib switch
+input double InpGridTPUSD       = 0;       // PROFIT 2: close a side basket when its total profit >= $ (0 = off, works from 1 leg)
+input int    InpGridTPPts      = 300;     // PROFIT 1: basket TP from average price (points, 300 = $3.00 move; 0 = off)
 input int    InpGridHardSLPts  = 0;       // Hard SL beyond the last leg when max legs reached (points, 0 = off = no SL at all)
-input bool   InpPairClose      = false;   // Floating-loss pair close (best + worst leg)
-input double InpPairProfit     = 1.0;     // Pair close when best + worst >= $
+input bool   InpPairClose      = true;    // Floating-loss pair close (best + worst leg)
+input double InpPairProfit     = 0.5;     // PROFIT 3: pair close when best + worst >= $
 
 input group "===== Trading Sessions (Exness GMT+0, winter times) ====="
 input bool          InpUseSessions     = false;       // Use session filter for new brackets (on top of regimes)
@@ -1152,6 +1155,7 @@ void GridSide(int side)
   {
    int n = 0; double lots = 0, pv = 0, lastPx = 0, firstLot = 0; datetime lastT = 0, firstT = D'2100.01.01';
    ulong bestT = 0, worstT = 0; double bestP = -DBL_MAX, worstP = DBL_MAX;
+   double sumP = 0;
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
       ulong t = PositionGetTicket(i);
@@ -1163,10 +1167,17 @@ void GridSide(int side)
       n++; lots += v; pv += v * op;
       if(ot >= lastT) { lastT = ot; lastPx = op; }
       if(ot < firstT) { firstT = ot; firstLot = v; }
+      sumP += p;
       if(p > bestP) { bestP = p; bestT = t; }
       if(p < worstP) { worstP = p; worstT = t; }
      }
    if(n == 0) return;
+   if(InpGridTPUSD > 0 && sumP >= InpGridTPUSD)                       // v1.05: basket profit in $
+     {
+      for(int i = PositionsTotal() - 1; i >= 0; i--) { ulong t = PositionGetTicket(i); if(t > 0 && MyPos() && ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) == side) ClosePos(t); }
+      Print(StringFormat("GRID basket $ TP: %s side closed at +%.2f (%d legs)", side > 0 ? "BUY" : "SELL", sumP, n));
+      return;
+     }
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID), ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double px = side > 0 ? ask : bid, gap = InpGridGapPts * gPt;
    if(n < InpGridMaxLegs && gap > 0 && (side > 0 ? px <= lastPx - gap : px >= lastPx + gap) && !gHalted)
@@ -1176,10 +1187,10 @@ void GridSide(int side)
      }
    if(n >= 2)
      {
-      double avg = pv / lots, tp = NormalizeDouble(avg + side * InpGridTPPts * gPt, _Digits);
+      double avg = pv / lots, tp = InpGridTPPts > 0 ? NormalizeDouble(avg + side * InpGridTPPts * gPt, _Digits) : 0;
       double sl = (n >= InpGridMaxLegs && InpGridHardSLPts > 0) ? NormalizeDouble(lastPx - side * InpGridHardSLPts * gPt, _Digits) : 0;
       double ex = side > 0 ? bid : ask;
-      if(side > 0 ? ex >= tp : ex <= tp) { for(int i = PositionsTotal() - 1; i >= 0; i--) { ulong t = PositionGetTicket(i); if(t > 0 && MyPos() && ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) == side) ClosePos(t); } Print("GRID basket TP"); return; }
+      if(tp > 0 && (side > 0 ? ex >= tp : ex <= tp)) { for(int i = PositionsTotal() - 1; i >= 0; i--) { ulong t = PositionGetTicket(i); if(t > 0 && MyPos() && ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) == side) ClosePos(t); } Print("GRID basket TP"); return; }
       for(int i = PositionsTotal() - 1; i >= 0; i--)
         {
          ulong t = PositionGetTicket(i);
