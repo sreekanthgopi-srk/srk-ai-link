@@ -15,9 +15,11 @@
 //|  TP 2R ~ +0.15R. All of these are selectable inputs.             |
 //|  v1.01: defaults = best tested variant (H1 EMA50 trend, RSI 14   |
 //|  close, 30/70, SL 1.5 ATR, TP 2R). Video settings still inputs.  |
+//|  v1.02: back to the ORIGINAL VIDEO settings (M30 structure, RSI 8 |
+//|  HLC3, 40/60, candle close). No ATR / time exit in video mode.   |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.01"
+#property version   "1.02"
 #property description "SRK Gold RSI8 Scalper: higher-TF trend + RSI 8 (HLC3) 40/60 pullback entries on M1/M5, with SRK standard add-ons and 10 dashboard styles."
 #property description "Backtest: Every tick based on real ticks, chart = entry TF (M1)."
 #include <Trade\Trade.mqh>
@@ -32,31 +34,31 @@ enum ENUM_GLOT      { GL_LINEAR = 0, GL_MARTI = 1, GL_FIB = 2, GL_LIN_MARTI = 3,
 enum ENUM_THEME     { TH_MIDNIGHT = 0, TH_OCEAN = 1, TH_FOREST = 2, TH_SUNSET = 3, TH_ROYAL = 4, TH_CARBON = 5, TH_PAPER = 6, TH_MATRIX = 7, TH_GOLD = 8, TH_NEON = 9 };
 
 input group "===== Trend (higher timeframe) ====="
-input ENUM_TIMEFRAMES InpTrendTF   = PERIOD_H1;    // Trend timeframe (best tested: H1; video: M30)
-input ENUM_TRENDMODE  InpTrendMode = TM_EMA;       // Trend mode: moving average (best tested) / price structure HH/HL (video) / off
+input ENUM_TIMEFRAMES InpTrendTF   = PERIOD_M30;   // Trend timeframe (video: M30 or H1)
+input ENUM_TRENDMODE  InpTrendMode = TM_STRUCTURE; // Trend mode: price structure HH/HL (video) / moving average / off
 input int    InpSwingK             = 3;      // Structure: swing strength (bars each side)
 input int    InpTrendMAPeriod      = 50;     // MA mode: EMA period
 input int    InpTrendMASlope       = 5;      // MA mode: EMA must rise / fall vs N bars ago
 
 input group "===== RSI entry (entry timeframe) ====="
 input ENUM_TIMEFRAMES InpEntryTF   = PERIOD_M1;  // Entry timeframe (video: M1 or M5)
-input int    InpRSIPeriod          = 14;     // RSI period (best tested 14; video 8)
-input ENUM_RSISRC InpRSISource     = RS_CLOSE; // RSI source (best tested: close; video: HLC3)
-input double InpBuyLevel           = 30;     // Uptrend: RSI pullback level (best tested 30; video 40)
-input double InpSellLevel          = 70;     // Downtrend: RSI rally level (best tested 70; video 60)
+input int    InpRSIPeriod          = 8;      // RSI period (video: 7-9, 8 recommended)
+input ENUM_RSISRC InpRSISource     = RS_HLC3; // RSI source (video: average of high, low, close)
+input double InpBuyLevel           = 40;     // Uptrend: RSI pullback level (video 40)
+input double InpSellLevel          = 60;     // Downtrend: RSI rally level (video 60)
 input int    InpLevelLookback      = 3;      // RSI must have touched the level within the last N bars
 input bool   InpNeedCandle         = true;   // Need a bullish / bearish candle close (video)
 
 input group "===== Exit ====="
-input ENUM_SLMODE InpSLMode        = SL_ATR;   // SL: ATR (best tested) / recent swing / fixed points
+input ENUM_SLMODE InpSLMode        = SL_SWING; // SL: recent pullback swing (video has no SL rule) / ATR / fixed points
 input int    InpSwingBars          = 6;      // Swing SL: lowest low / highest high of last N bars
 input int    InpSLBufPts           = 20;     // Swing SL buffer beyond the swing (points, 20 = $0.20)
 input double InpSLATR              = 1.5;    // ATR SL: x ATR(14) of the entry TF
 input int    InpSLFixedPts         = 300;    // Fixed SL (points)
 input int    InpMinSLPts           = 30;     // Skip trade if SL distance < this (points)
 input int    InpMaxSLPts           = 500;    // Skip trade if SL distance > this (points)
-input double InpTPR                = 2.0;    // TP = R multiple of the SL distance (best tested 2.0; video build 1.5)
-input int    InpMaxHoldBars        = 60;     // Time exit after N entry-TF bars (0 = off)
+input double InpTPR                = 1.5;    // TP = R multiple of the SL distance (video has no TP rule)
+input int    InpMaxHoldBars        = 0;      // Time exit after N entry-TF bars (0 = off; not in the video)
 input bool   InpOneTrade           = true;   // One trade at a time
 
 input group "===== Risk ====="
