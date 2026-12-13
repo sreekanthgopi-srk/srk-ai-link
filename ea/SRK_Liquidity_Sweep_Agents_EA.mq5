@@ -795,6 +795,7 @@ string SessText()
   }
 //| Dashboard: 10 styles                                             |
 //+------------------------------------------------------------------+
+int  gTheme = 0;
 struct Theme { string name, font, sep; int size; color bg, border, title, text, dim, good, bad, warn, accent, head; bool upper; };
 Theme TH;
 
@@ -894,7 +895,6 @@ double   gPt = 0.01;
 bool     gGold = true;
 int      hATR = INVALID_HANDLE, hEMA = INVALID_HANDLE;
 double   gATR = 0, gEMA = 0, gSpreadPts = 0;
-int      gTheme = 0;
 
 //--- 2 MAPPER state
 struct Liq { double price; datetime t; int side; string kind; };   // side +1 = buy-side (highs), -1 = sell-side (lows)
