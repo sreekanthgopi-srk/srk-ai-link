@@ -17,9 +17,10 @@
 //|  close, 30/70, SL 1.5 ATR, TP 2R). Video settings still inputs.  |
 //|  v1.02: back to the ORIGINAL VIDEO settings (M30 structure, RSI 8 |
 //|  HLC3, 40/60, candle close). No ATR / time exit in video mode.   |
+//|  v1.03: basket profit close = $2 per 0.01 lot (per side).        |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.02"
+#property version   "1.03"
 #property description "SRK Gold RSI8 Scalper: higher-TF trend + RSI 8 (HLC3) 40/60 pullback entries on M1/M5, with SRK standard add-ons and 10 dashboard styles."
 #property description "Backtest: Every tick based on real ticks, chart = entry TF (M1)."
 #include <Trade\Trade.mqh>
@@ -60,6 +61,8 @@ input int    InpMaxSLPts           = 500;    // Skip trade if SL distance > this
 input double InpTPR                = 1.5;    // TP = R multiple of the SL distance (video has no TP rule)
 input int    InpMaxHoldBars        = 0;      // Time exit after N entry-TF bars (0 = off; not in the video)
 input bool   InpOneTrade           = true;   // One trade at a time
+input bool   InpUseBasketTP        = true;   // Basket profit close (per side, all trades incl. grid legs)
+input double InpBasketUSDPer001    = 2.0;    // Basket profit $ per 0.01 lot (0.03 lots open -> close at $6)
 
 input group "===== Risk ====="
 input ENUM_RL_LOT InpLotMode       = RL_FIXED; // Lot mode
@@ -1025,6 +1028,41 @@ void OnNewBar()
      }
   }
 
+// v1.03: basket profit per 0.01 lot (each side separately)
+void BasketTP()
+  {
+   if(!InpUseBasketTP || InpBasketUSDPer001 <= 0) return;
+   for(int side = 1; side >= -1; side -= 2)
+     {
+      double lots = 0, pl = 0; int n = 0;
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+        {
+         ulong t = PositionGetTicket(i);
+         if(t == 0 || !MyPos()) continue;
+         if(((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) != side) continue;
+         lots += PositionGetDouble(POSITION_VOLUME);
+         pl += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP) + PositionGetDouble(POSITION_COMMISSION);
+         n++;
+        }
+      if(n == 0) continue;
+      double target = InpBasketUSDPer001 * lots / 0.01;
+      if(pl < target) continue;
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+        {
+         ulong t = PositionGetTicket(i);
+         if(t > 0 && MyPos() && ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) == side) ClosePos(t);
+        }
+      Print(StringFormat("BASKET TP: %s side closed at +%.2f (target %.2f = $%.2f x %.2f lots / 0.01, %d trade(s))", side > 0 ? "BUY" : "SELL", pl, target, InpBasketUSDPer001, lots, n));
+     }
+  }
+
+double BasketTarget()
+  {
+   double lots = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--) { ulong t = PositionGetTicket(i); if(t > 0 && MyPos()) lots += PositionGetDouble(POSITION_VOLUME); }
+   return InpBasketUSDPer001 * lots / 0.01;
+  }
+
 void TimeExit()
   {
    if(InpMaxHoldBars <= 0) return;
@@ -1130,7 +1168,9 @@ void DrawDashboard()
    TLbl(4, U("Last block: ") + gBlockTxt, gBlockTxt == "OK" || gBlockTxt == "-" ? TH.dim : TH.warn);
    int np = CountPos(); double pl = 0;
    for(int i = PositionsTotal() - 1; i >= 0; i--) { ulong t = PositionGetTicket(i); if(t > 0 && MyPos()) pl += PositionGetDouble(POSITION_PROFIT); }
-   TLbl(5, StringFormat("%s%d open, P/L %.2f%sSL %s%sTP %.1fR%stime exit %d bars", U("Position: "), np, pl, sp, InpSLMode == SL_SWING ? "swing" : (InpSLMode == SL_ATR ? "ATR" : "fixed"), sp, InpTPR, sp, InpMaxHoldBars), np > 0 ? (pl >= 0 ? TH.good : TH.bad) : TH.dim);
+   string bk = InpUseBasketTP ? StringFormat("basket $%.2f/0.01 lot%s", InpBasketUSDPer001, np > 0 ? StringFormat(" (target $%.2f)", BasketTarget()) : "") : "basket off";
+   TLbl(5, StringFormat("%s%d open, P/L %.2f%sSL %s%sTP %.1fR%s%s%stime exit %s", U("Position: "), np, pl, sp, InpSLMode == SL_SWING ? "swing" : (InpSLMode == SL_ATR ? "ATR" : "fixed"), sp, InpTPR, sp, bk, sp,
+        InpMaxHoldBars > 0 ? IntegerToString(InpMaxHoldBars) + " bars" : "off"), np > 0 ? (pl >= 0 ? TH.good : TH.bad) : TH.dim);
    TLbl(6, StringFormat("%ssignals %d%strades %d%sday P/L %.2f%sspread %.0f pts%s", U("Today: "), gSignals, sp, gTradesToday, sp, gDayPnL, sp, gSpreadPts, gHalted ? " | HALTED" : ""), gDayPnL >= 0 ? TH.good : TH.warn);
    string nw = "news: off";
    if(InpUseNews) nw = gNewsBlock ? "NEWS BLOCK " + gNextNewsTitle : (gNextNewsT > 0 ? "next " + gNextNewsTitle + " in " + Countdown((int)(gNextNewsT - TimeCurrent())) : "no news loaded (" + IntegerToString(ArraySize(gNT)) + ")");
@@ -1231,6 +1271,7 @@ void OnTick()
    UpdateTrend();
    datetime bt = iTime(_Symbol, InpEntryTF, 0);
    if(bt != gEntryBar && bt > 0) { gEntryBar = bt; OnNewBar(); }
+   BasketTP();
    TimeExit();
    if(InpUseGrid) { GridSide(1); GridSide(-1); }
    DrawLines();
