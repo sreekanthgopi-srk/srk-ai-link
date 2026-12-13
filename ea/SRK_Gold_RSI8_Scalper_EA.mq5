@@ -18,9 +18,11 @@
 //|  v1.02: back to the ORIGINAL VIDEO settings (M30 structure, RSI 8 |
 //|  HLC3, 40/60, candle close). No ATR / time exit in video mode.   |
 //|  v1.03: basket profit close = $2 per 0.01 lot (per side).        |
+//|  v1.04: 8 basket exit modes ($/lot, points, per-leg, LIFO,       |
+//|  trailing, half+trail, ATR, time decay) + chop both-ways option. |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.03"
+#property version   "1.04"
 #property description "SRK Gold RSI8 Scalper: higher-TF trend + RSI 8 (HLC3) 40/60 pullback entries on M1/M5, with SRK standard add-ons and 10 dashboard styles."
 #property description "Backtest: Every tick based on real ticks, chart = entry TF (M1)."
 #include <Trade\Trade.mqh>
@@ -32,6 +34,7 @@ enum ENUM_RSISRC    { RS_HLC3 = 0, RS_CLOSE = 1, RS_OHLC4 = 2 };
 enum ENUM_SLMODE    { SL_SWING = 0, SL_ATR = 1, SL_FIXED = 2 };
 enum ENUM_RL_LOT    { RL_FIXED = 0, RL_RISK = 1 };
 enum ENUM_GLOT      { GL_LINEAR = 0, GL_MARTI = 1, GL_FIB = 2, GL_LIN_MARTI = 3, GL_LIN_FIB = 4, GL_FIXED = 5 };
+enum ENUM_BASKETX  { BX_USD_PER_LOT = 0, BX_POINTS_AVG = 1, BX_PER_LEG = 2, BX_LIFO = 3, BX_TRAIL = 4, BX_HALF_TRAIL = 5, BX_ATR = 6, BX_TIME_DECAY = 7 };
 enum ENUM_THEME     { TH_MIDNIGHT = 0, TH_OCEAN = 1, TH_FOREST = 2, TH_SUNSET = 3, TH_ROYAL = 4, TH_CARBON = 5, TH_PAPER = 6, TH_MATRIX = 7, TH_GOLD = 8, TH_NEON = 9 };
 
 input group "===== Trend (higher timeframe) ====="
@@ -61,8 +64,21 @@ input int    InpMaxSLPts           = 500;    // Skip trade if SL distance > this
 input double InpTPR                = 1.5;    // TP = R multiple of the SL distance (video has no TP rule)
 input int    InpMaxHoldBars        = 0;      // Time exit after N entry-TF bars (0 = off; not in the video)
 input bool   InpOneTrade           = true;   // One trade at a time
-input bool   InpUseBasketTP        = true;   // Basket profit close (per side, all trades incl. grid legs)
-input double InpBasketUSDPer001    = 2.0;    // Basket profit $ per 0.01 lot (0.03 lots open -> close at $6)
+
+input group "===== Basket profit (exit mode) ====="
+input bool   InpUseBasketTP        = true;   // Basket profit management ON (per side, incl. grid legs)
+input ENUM_BASKETX InpBasketMode   = BX_USD_PER_LOT; // Exit mode: $/0.01 lot | points from avg | per-leg | LIFO | trailing | half+trail | ATR | time decay
+input double InpBasketUSDPer001    = 2.0;    // $ per 0.01 lot target (used by $, trailing, half+trail, time decay; 0.03 lots -> $6)
+input int    InpBasketPts          = 200;    // POINTS mode: basket TP from average price (points)
+input int    InpLegTPPts           = 300;    // PER-LEG / LIFO: each leg's own TP (points; tip: = grid gap)
+input bool   InpLegAlsoUSD         = true;   // PER-LEG / LIFO: also close the whole side at the $ target
+input double InpTrailLockPct       = 65;     // TRAILING: after the target, lock this % of the peak profit
+input double InpHalfClosePct       = 50;     // HALF+TRAIL: close this % of the lots at the target, trail the rest
+input double InpBasketATR          = 0.8;    // ATR mode: target distance from average = x ATR(14) of the entry TF
+input int    InpDecayStartBars     = 30;     // TIME DECAY: target starts falling after N entry-TF bars
+input int    InpDecayBars          = 60;     // TIME DECAY: ... reaching the minimum after N more bars
+input double InpDecayMinUSD        = 0.3;    // TIME DECAY: minimum $ per 0.01 lot (break-even + small)
+input bool   InpChopBothWays       = false;  // CHOP: when the trend is unclear/flat, allow buy AND sell signals
 
 input group "===== Risk ====="
 input ENUM_RL_LOT InpLotMode       = RL_FIXED; // Lot mode
@@ -85,7 +101,6 @@ input int    InpGridMaxLegs      = 4;      // Max legs (incl. first)
 input double InpGridLotInc       = 0.01;   // Linear increase per leg
 input double InpGridMult         = 1.5;    // Martingale multiplier
 input int    InpGridLinLegs      = 3;      // Linear legs before Marti/Fib switch
-input int    InpGridTPPts        = 200;    // Basket TP from average (points)
 input int    InpGridHardSLPts    = 0;      // Hard SL beyond last leg at max legs (points, 0 = off)
 input bool   InpPairClose        = false;  // Floating-loss pair close (best + worst leg)
 input double InpPairProfit       = 1.0;    // Pair close when best + worst >= $
@@ -995,7 +1010,8 @@ void OnNewBar()
    for(int k = 1; k <= InpLevelLookback; k++) { mn = MathMin(mn, r[k]); mx = MathMax(mx, r[k]); }
    double o1 = iOpen(_Symbol, InpEntryTF, 1), c1 = iClose(_Symbol, InpEntryTF, 1);
    int s = 0;
-   bool upOK = InpTrendMode == TM_OFF || gTrend == 1, dnOK = InpTrendMode == TM_OFF || gTrend == -1;
+   bool chop = InpChopBothWays && gTrend == 0;
+   bool upOK = InpTrendMode == TM_OFF || gTrend == 1 || chop, dnOK = InpTrendMode == TM_OFF || gTrend == -1 || chop;
    if(upOK && mn <= InpBuyLevel && r[0] > r[1] && (!InpNeedCandle || c1 > o1)) s = 1;
    else if(dnOK && mx >= InpSellLevel && r[0] < r[1] && (!InpNeedCandle || c1 < o1)) s = -1;
    if(s == 0) return;
@@ -1028,32 +1044,48 @@ void OnNewBar()
      }
   }
 
-// v1.03: basket profit per 0.01 lot (each side separately)
-void BasketTP()
+//+------------------------------------------------------------------+
+//| v1.04: BASKET PROFIT MANAGER - 8 exit modes (per side)           |
+//+------------------------------------------------------------------+
+double   gPeak[2], gLock[2];
+bool     gTrailOn[2], gHalfDone[2];
+string   gBasketTxt = "-";
+
+string BXName(int m)
   {
-   if(!InpUseBasketTP || InpBasketUSDPer001 <= 0) return;
-   for(int side = 1; side >= -1; side -= 2)
+   switch(m)
      {
-      double lots = 0, pl = 0; int n = 0;
-      for(int i = PositionsTotal() - 1; i >= 0; i--)
-        {
-         ulong t = PositionGetTicket(i);
-         if(t == 0 || !MyPos()) continue;
-         if(((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) != side) continue;
-         lots += PositionGetDouble(POSITION_VOLUME);
-         pl += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-         n++;
-        }
-      if(n == 0) continue;
-      double target = InpBasketUSDPer001 * lots / 0.01;
-      if(pl < target) continue;
-      for(int i = PositionsTotal() - 1; i >= 0; i--)
-        {
-         ulong t = PositionGetTicket(i);
-         if(t > 0 && MyPos() && ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) == side) ClosePos(t);
-        }
-      Print(StringFormat("BASKET TP: %s side closed at +%.2f (target %.2f = $%.2f x %.2f lots / 0.01, %d trade(s))", side > 0 ? "BUY" : "SELL", pl, target, InpBasketUSDPer001, lots, n));
+      case BX_USD_PER_LOT: return "$/0.01 lot";
+      case BX_POINTS_AVG:  return "points from avg";
+      case BX_PER_LEG:     return "per-leg TP";
+      case BX_LIFO:        return "LIFO peel-off";
+      case BX_TRAIL:       return "trailing profit";
+      case BX_HALF_TRAIL:  return "half + trail";
+      case BX_ATR:         return "ATR target";
+      case BX_TIME_DECAY:  return "time decay";
      }
+   return "?";
+  }
+
+int SideOf() { return (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1; }
+
+void CloseSideAll(int side, string why)
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--) { ulong t = PositionGetTicket(i); if(t > 0 && MyPos() && SideOf() == side) ClosePos(t); }
+   Print("BASKET ", side > 0 ? "BUY" : "SELL", " closed (", BXName(InpBasketMode), "): ", why);
+  }
+
+void SetTP(ulong t, double tp)
+  {
+   if(!PositionSelectByTicket(t)) return;
+   double cur = PositionGetDouble(POSITION_TP), sl = PositionGetDouble(POSITION_SL);
+   tp = tp > 0 ? NormalizeDouble(tp, _Digits) : 0;
+   if(MathAbs(cur - tp) <= _Point * 0.5) return;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID), ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double lvl = MathMax((double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL), (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL)) * _Point;
+   bool isBuy = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
+   if(tp > 0 && (isBuy ? tp <= bid + lvl : tp >= ask - lvl)) return;      // too close / already passed - handled virtually
+   trade.PositionModify(t, sl, tp);
   }
 
 double BasketTarget()
@@ -1061,6 +1093,118 @@ double BasketTarget()
    double lots = 0;
    for(int i = PositionsTotal() - 1; i >= 0; i--) { ulong t = PositionGetTicket(i); if(t > 0 && MyPos()) lots += PositionGetDouble(POSITION_VOLUME); }
    return InpBasketUSDPer001 * lots / 0.01;
+  }
+
+void ManageBasketSide(int side)
+  {
+   int k = side > 0 ? 0 : 1;
+   ulong tk[]; double vol[], op[], pr[]; datetime ot[];
+   int n = 0; double lots = 0, pv = 0, pl = 0; datetime first = D'2100.01.01';
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !MyPos() || SideOf() != side) continue;
+      ArrayResize(tk, n + 1); ArrayResize(vol, n + 1); ArrayResize(op, n + 1); ArrayResize(pr, n + 1); ArrayResize(ot, n + 1);
+      tk[n] = t; vol[n] = PositionGetDouble(POSITION_VOLUME); op[n] = PositionGetDouble(POSITION_PRICE_OPEN);
+      pr[n] = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP); ot[n] = (datetime)PositionGetInteger(POSITION_TIME);
+      lots += vol[n]; pv += vol[n] * op[n]; pl += pr[n]; if(ot[n] < first) first = ot[n];
+      n++;
+     }
+   if(n == 0) { gPeak[k] = 0; gLock[k] = 0; gTrailOn[k] = false; gHalfDone[k] = false; return; }
+   double avg = pv / lots, target = InpBasketUSDPer001 * lots / 0.01;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID), ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK), px = side > 0 ? bid : ask;
+   string sd = side > 0 ? "BUY" : "SELL";
+   int last = 0; for(int j = 1; j < n; j++) if(ot[j] >= ot[last]) last = j;
+   switch(InpBasketMode)
+     {
+      case BX_USD_PER_LOT:
+         gBasketTxt = StringFormat("%s %d leg(s) P/L %.2f / target %.2f", sd, n, pl, target);
+         if(InpBasketUSDPer001 > 0 && pl >= target) CloseSideAll(side, StringFormat("+%.2f >= %.2f", pl, target));
+         break;
+      case BX_POINTS_AVG:
+        {
+         double tp = avg + side * InpBasketPts * gPt;
+         gBasketTxt = StringFormat("%s %d leg(s) avg %s TP %s (%d pts)", sd, n, DoubleToString(avg, _Digits), DoubleToString(tp, _Digits), InpBasketPts);
+         if(side > 0 ? px >= tp : px <= tp) { CloseSideAll(side, "avg + points reached"); break; }
+         if(n >= 2) for(int j = 0; j < n; j++) SetTP(tk[j], tp);
+         break;
+        }
+      case BX_PER_LEG:
+      case BX_LIFO:
+        {
+         gBasketTxt = StringFormat("%s %d leg(s) P/L %.2f | %s %d pts%s", sd, n, pl, InpBasketMode == BX_PER_LEG ? "each leg TP" : "last leg TP", InpLegTPPts, InpLegAlsoUSD ? StringFormat(" | side target %.2f", target) : "");
+         if(InpLegAlsoUSD && InpBasketUSDPer001 > 0 && pl >= target) { CloseSideAll(side, StringFormat("side target +%.2f", pl)); break; }
+         if(n < 2) break;                                        // single trade keeps its own TP
+         for(int j = 0; j < n; j++)
+           {
+            bool give = InpBasketMode == BX_PER_LEG || j == last;
+            double tp = give ? op[j] + side * InpLegTPPts * gPt : 0;
+            if(give && (side > 0 ? px >= tp : px <= tp)) { if(ClosePos(tk[j])) Print("BASKET leg ", tk[j], " closed at its leg TP (", BXName(InpBasketMode), ")"); continue; }
+            SetTP(tk[j], tp);
+           }
+         break;
+        }
+      case BX_TRAIL:
+      case BX_HALF_TRAIL:
+        {
+         for(int j = 0; j < n; j++) SetTP(tk[j], 0);            // trailing replaces fixed TPs
+         if(!gTrailOn[k] && InpBasketUSDPer001 > 0 && pl >= target)
+           {
+            gTrailOn[k] = true; gPeak[k] = pl;
+            if(InpBasketMode == BX_HALF_TRAIL && !gHalfDone[k])
+              {
+               gHalfDone[k] = true;
+               double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP), mn = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN), closed = 0, want = lots * InpHalfClosePct / 100.0;
+               for(int j = 0; j < n && closed < want - 1e-9; j++)
+                 {
+                  double cv = MathFloor(MathMin(vol[j] * InpHalfClosePct / 100.0, want - closed) / step + 1e-9) * step;
+                  if(cv >= mn && vol[j] - cv >= mn - 1e-9) { if(trade.PositionClosePartial(tk[j], NormalizeDouble(cv, 2))) closed += cv; }
+                 }
+               for(int j = 0; j < n && closed < want - 1e-9; j++)          // legs too small to split: close whole legs
+                 if(PositionSelectByTicket(tk[j]) && PositionGetDouble(POSITION_VOLUME) <= mn + 1e-9 && n > 1) { if(ClosePos(tk[j])) closed += vol[j]; }
+               Print(StringFormat("BASKET %s half closed (%.2f of %.2f lots) at +%.2f - trailing the rest", sd, closed, lots, pl));
+               return;
+              }
+           }
+         if(gTrailOn[k])
+           {
+            gPeak[k] = MathMax(gPeak[k], pl);
+            gLock[k] = gPeak[k] * InpTrailLockPct / 100.0;
+            gBasketTxt = StringFormat("%s TRAILING peak %.2f lock %.2f now %.2f", sd, gPeak[k], gLock[k], pl);
+            if(pl <= gLock[k]) CloseSideAll(side, StringFormat("trail lock hit %.2f (peak %.2f)", pl, gPeak[k]));
+           }
+         else gBasketTxt = StringFormat("%s %d leg(s) P/L %.2f - trailing starts at %.2f", sd, n, pl, target);
+         break;
+        }
+      case BX_ATR:
+        {
+         double dist = InpBasketATR * gATR, tp = avg + side * dist;
+         gBasketTxt = StringFormat("%s %d leg(s) avg %s ATR target %s (%.0f pts)", sd, n, DoubleToString(avg, _Digits), DoubleToString(tp, _Digits), dist / gPt);
+         if(dist > 0 && (side > 0 ? px >= tp : px <= tp)) CloseSideAll(side, StringFormat("ATR target %.2f reached", dist));
+         break;
+        }
+      case BX_TIME_DECAY:
+        {
+         int bars = (int)((TimeCurrent() - first) / PeriodSeconds(InpEntryTF));
+         double per = InpBasketUSDPer001;
+         if(bars > InpDecayStartBars && InpDecayBars > 0)
+           {
+            double f = MathMin(1.0, (bars - InpDecayStartBars) / (double)InpDecayBars);
+            per = InpBasketUSDPer001 - f * (InpBasketUSDPer001 - InpDecayMinUSD);
+           }
+         double tg = per * lots / 0.01;
+         gBasketTxt = StringFormat("%s %d leg(s) P/L %.2f / target %.2f ($%.2f per 0.01, %d bars)", sd, n, pl, tg, per, bars);
+         if(pl >= tg) CloseSideAll(side, StringFormat("+%.2f >= decayed target %.2f", pl, tg));
+         break;
+        }
+     }
+  }
+
+void BasketTP()
+  {
+   if(!InpUseBasketTP) { gBasketTxt = "basket management off"; return; }
+   ManageBasketSide(1);
+   ManageBasketSide(-1);
   }
 
 void TimeExit()
@@ -1128,20 +1272,14 @@ void GridSide(int side)
      }
    if(n >= 2)
      {
-      double avg = pv / lots, tp = InpGridTPPts > 0 ? NormalizeDouble(avg + side * InpGridTPPts * gPt, _Digits) : 0;
       double sl = (n >= InpGridMaxLegs && InpGridHardSLPts > 0) ? NormalizeDouble(lastPx - side * InpGridHardSLPts * gPt, _Digits) : 0;
-      double ex = side > 0 ? bid : ask;
-      if(tp > 0 && (side > 0 ? ex >= tp : ex <= tp))
-        {
-         for(int i = PositionsTotal() - 1; i >= 0; i--) { ulong t = PositionGetTicket(i); if(t > 0 && MyPos() && ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) == side) ClosePos(t); }
-         Print("GRID basket TP"); return;
-        }
-      for(int i = PositionsTotal() - 1; i >= 0; i--)
-        {
-         ulong t = PositionGetTicket(i);
-         if(t == 0 || !MyPos() || ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) != side) continue;
-         if(MathAbs(PositionGetDouble(POSITION_TP) - tp) > _Point * 0.5 || MathAbs(PositionGetDouble(POSITION_SL) - sl) > _Point * 0.5) trade.PositionModify(t, sl, tp);
-        }
+      if(InpGridNoSL || sl > 0)                                   // TPs are owned by the basket manager
+         for(int i = PositionsTotal() - 1; i >= 0; i--)
+           {
+            ulong t = PositionGetTicket(i);
+            if(t == 0 || !MyPos() || ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) != side) continue;
+            if(MathAbs(PositionGetDouble(POSITION_SL) - sl) > _Point * 0.5) trade.PositionModify(t, sl, PositionGetDouble(POSITION_TP));
+           }
       if(InpPairClose && n >= 3 && bestT != worstT && bestP + worstP >= InpPairProfit) { ClosePos(bestT); ClosePos(worstT); Print("Pair close: ", DoubleToString(bestP + worstP, 2)); }
      }
   }
@@ -1156,7 +1294,7 @@ void DrawDashboard()
    datetime now = gTester ? TimeCurrent() : TimeLocal();
    if(now - last < (gTester ? 60 : 1) && !gDashForce) return;
    last = now; gDashForce = false;
-   int rows = 14, w = 740;
+   int rows = 15, w = 760;
    TRect("BG", InpDashX, InpDashY, w, rows * RowH() + 16, TH.bg, TH.border);
    TRect("HEAD", InpDashX + 1, InpDashY + 1, w - 2, RowH() + 6, TH.head, TH.head);
    string sp = TH.sep;
@@ -1168,7 +1306,7 @@ void DrawDashboard()
    TLbl(4, U("Last block: ") + gBlockTxt, gBlockTxt == "OK" || gBlockTxt == "-" ? TH.dim : TH.warn);
    int np = CountPos(); double pl = 0;
    for(int i = PositionsTotal() - 1; i >= 0; i--) { ulong t = PositionGetTicket(i); if(t > 0 && MyPos()) pl += PositionGetDouble(POSITION_PROFIT); }
-   string bk = InpUseBasketTP ? StringFormat("basket $%.2f/0.01 lot%s", InpBasketUSDPer001, np > 0 ? StringFormat(" (target $%.2f)", BasketTarget()) : "") : "basket off";
+   string bk = InpUseBasketTP ? "exit " + BXName(InpBasketMode) : "basket off";
    TLbl(5, StringFormat("%s%d open, P/L %.2f%sSL %s%sTP %.1fR%s%s%stime exit %s", U("Position: "), np, pl, sp, InpSLMode == SL_SWING ? "swing" : (InpSLMode == SL_ATR ? "ATR" : "fixed"), sp, InpTPR, sp, bk, sp,
         InpMaxHoldBars > 0 ? IntegerToString(InpMaxHoldBars) + " bars" : "off"), np > 0 ? (pl >= 0 ? TH.good : TH.bad) : TH.dim);
    TLbl(6, StringFormat("%ssignals %d%strades %d%sday P/L %.2f%sspread %.0f pts%s", U("Today: "), gSignals, sp, gTradesToday, sp, gDayPnL, sp, gSpreadPts, gHalted ? " | HALTED" : ""), gDayPnL >= 0 ? TH.good : TH.warn);
@@ -1183,6 +1321,7 @@ void DrawDashboard()
    DrawSessButtons(10);
    ThemeButton(10);
    double bal = AccountInfoDouble(ACCOUNT_BALANCE), eq = AccountInfoDouble(ACCOUNT_EQUITY), dd = bal > 0 ? (bal - eq) / bal * 100 : 0;
+   TLbl(14, U("Basket: ") + gBasketTxt, StringFind(gBasketTxt, "TRAILING") >= 0 ? TH.good : TH.dim);
    TLbl(12, StringFormat("%s%.2f%sequity %.2f%sDD %.2f%%", U("Balance: "), bal, sp, eq, sp, dd), dd > 5 ? TH.warn : TH.text);
    TLbl(13, StringFormat("%s%s%sGMT %s%slast: %.70s", U("Server: "), TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS), sp, TimeToString(GMTNow(), TIME_MINUTES), sp, gLastSignal), TH.dim);
   }
