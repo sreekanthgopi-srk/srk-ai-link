@@ -22,9 +22,10 @@
 //|  trailing, half+trail, ATR, time decay).                         |
 //|  v1.05: ONLY the basket options vs v1.03 - strategy, entries and |
 //|  grid average TP exactly as v1.03 (chop option removed).         |
+//|  v1.06: + MULTI TP basket mode (3 staged targets, partial close). |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.05"
+#property version   "1.06"
 #property description "SRK Gold RSI8 Scalper: higher-TF trend + RSI 8 (HLC3) 40/60 pullback entries on M1/M5, with SRK standard add-ons and 10 dashboard styles."
 #property description "Backtest: Every tick based on real ticks, chart = entry TF (M1)."
 #include <Trade\Trade.mqh>
@@ -36,7 +37,7 @@ enum ENUM_RSISRC    { RS_HLC3 = 0, RS_CLOSE = 1, RS_OHLC4 = 2 };
 enum ENUM_SLMODE    { SL_SWING = 0, SL_ATR = 1, SL_FIXED = 2 };
 enum ENUM_RL_LOT    { RL_FIXED = 0, RL_RISK = 1 };
 enum ENUM_GLOT      { GL_LINEAR = 0, GL_MARTI = 1, GL_FIB = 2, GL_LIN_MARTI = 3, GL_LIN_FIB = 4, GL_FIXED = 5 };
-enum ENUM_BASKETX  { BX_USD_PER_LOT = 0, BX_POINTS_AVG = 1, BX_PER_LEG = 2, BX_LIFO = 3, BX_TRAIL = 4, BX_HALF_TRAIL = 5, BX_ATR = 6, BX_TIME_DECAY = 7 };
+enum ENUM_BASKETX  { BX_USD_PER_LOT = 0, BX_POINTS_AVG = 1, BX_PER_LEG = 2, BX_LIFO = 3, BX_TRAIL = 4, BX_HALF_TRAIL = 5, BX_ATR = 6, BX_TIME_DECAY = 7, BX_MULTI_TP = 8 };
 enum ENUM_THEME     { TH_MIDNIGHT = 0, TH_OCEAN = 1, TH_FOREST = 2, TH_SUNSET = 3, TH_ROYAL = 4, TH_CARBON = 5, TH_PAPER = 6, TH_MATRIX = 7, TH_GOLD = 8, TH_NEON = 9 };
 
 input group "===== Trend (higher timeframe) ====="
@@ -69,7 +70,7 @@ input bool   InpOneTrade           = true;   // One trade at a time
 
 input group "===== Basket profit (exit mode) ====="
 input bool   InpUseBasketTP        = true;   // Basket profit management ON (per side, incl. grid legs)
-input ENUM_BASKETX InpBasketMode   = BX_USD_PER_LOT; // Exit mode: $/0.01 lot | points from avg | per-leg | LIFO | trailing | half+trail | ATR | time decay
+input ENUM_BASKETX InpBasketMode   = BX_USD_PER_LOT; // Exit mode: $/0.01 lot | points | per-leg | LIFO | trailing | half+trail | ATR | time decay | MULTI TP
 input double InpBasketUSDPer001    = 2.0;    // $ per 0.01 lot target (used by $, trailing, half+trail, time decay; 0.03 lots -> $6)
 input int    InpBasketPts          = 200;    // POINTS mode: basket TP from average price (points)
 input int    InpLegTPPts           = 300;    // PER-LEG / LIFO: each leg's own TP (points; tip: = grid gap)
@@ -80,6 +81,12 @@ input double InpBasketATR          = 0.8;    // ATR mode: target distance from a
 input int    InpDecayStartBars     = 30;     // TIME DECAY: target starts falling after N entry-TF bars
 input int    InpDecayBars          = 60;     // TIME DECAY: ... reaching the minimum after N more bars
 input double InpDecayMinUSD        = 0.3;    // TIME DECAY: minimum $ per 0.01 lot (break-even + small)
+input double InpMTP1USD            = 2.0;    // MULTI TP: target 1 - $ per 0.01 lot
+input double InpMTP1Pct            = 33;     // MULTI TP: close % of the basket lots at target 1
+input double InpMTP2USD            = 4.0;    // MULTI TP: target 2 - $ per 0.01 lot
+input double InpMTP2Pct            = 33;     // MULTI TP: close % of the basket lots at target 2
+input double InpMTP3USD            = 6.0;    // MULTI TP: target 3 - $ per 0.01 lot (closes ALL that is left)
+input bool   InpMTPBEAfter1        = true;   // MULTI TP: after target 1, close the rest if profit falls back to 0 (break-even)
 
 input group "===== Risk ====="
 input ENUM_RL_LOT InpLotMode       = RL_FIXED; // Lot mode
@@ -1048,7 +1055,8 @@ void OnNewBar()
 //+------------------------------------------------------------------+
 //| v1.04: BASKET PROFIT MANAGER - 8 exit modes (per side)           |
 //+------------------------------------------------------------------+
-double   gPeak[2], gLock[2];
+double   gPeak[2], gLock[2], gOrigLots[2];
+int      gStage[2];
 bool     gTrailOn[2], gHalfDone[2];
 string   gBasketTxt = "-";
 
@@ -1064,6 +1072,7 @@ string BXName(int m)
       case BX_HALF_TRAIL:  return "half + trail";
       case BX_ATR:         return "ATR target";
       case BX_TIME_DECAY:  return "time decay";
+      case BX_MULTI_TP:    return "multi TP (3 targets)";
      }
    return "?";
   }
@@ -1111,7 +1120,7 @@ void ManageBasketSide(int side)
       lots += vol[n]; pv += vol[n] * op[n]; pl += pr[n]; if(ot[n] < first) first = ot[n];
       n++;
      }
-   if(n == 0) { gPeak[k] = 0; gLock[k] = 0; gTrailOn[k] = false; gHalfDone[k] = false; return; }
+   if(n == 0) { gPeak[k] = 0; gLock[k] = 0; gTrailOn[k] = false; gHalfDone[k] = false; gStage[k] = 0; gOrigLots[k] = 0; return; }
    double avg = pv / lots, target = InpBasketUSDPer001 * lots / 0.01;
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID), ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK), px = side > 0 ? bid : ask;
    string sd = side > 0 ? "BUY" : "SELL";
@@ -1184,6 +1193,32 @@ void ManageBasketSide(int side)
          if(dist > 0 && (side > 0 ? px >= tp : px <= tp)) CloseSideAll(side, StringFormat("ATR target %.2f reached", dist));
          break;
         }
+      case BX_MULTI_TP:
+        {
+         for(int j = 0; j < n; j++) SetTP(tk[j], 0);            // the 3 basket targets replace fixed TPs
+         if(gStage[k] == 0) gOrigLots[k] = lots;                 // basket size before any partial close
+         double per = lots > 0 ? pl / (lots / 0.01) : 0;         // current profit per 0.01 lot
+         double t1 = InpMTP1USD, t2 = InpMTP2USD, t3 = InpMTP3USD;
+         gBasketTxt = StringFormat("%s stage %d/3 | %.2f per 0.01 lot | targets %.2f / %.2f / %.2f", sd, gStage[k], per, t1, t2, t3);
+         if(per >= t3) { CloseSideAll(side, StringFormat("multi TP target 3 (%.2f per 0.01)", per)); break; }
+         if(gStage[k] >= 1 && InpMTPBEAfter1 && pl <= 0) { CloseSideAll(side, "multi TP: back to break-even after target 1"); break; }
+         int want = 0; double pct = 0;
+         if(gStage[k] == 0 && per >= t1) { want = 1; pct = InpMTP1Pct; }
+         else if(gStage[k] == 1 && per >= t2) { want = 2; pct = InpMTP2Pct; }
+         if(want == 0) break;
+         gStage[k] = want;
+         double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP), mn = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+         double goal = gOrigLots[k] * pct / 100.0, closed = 0;
+         for(int j = 0; j < n && closed < goal - 1e-9; j++)
+           {
+            double cv = MathFloor(MathMin(vol[j], goal - closed) / step + 1e-9) * step;
+            if(cv < mn) continue;
+            if(vol[j] - cv < mn - 1e-9) { if(ClosePos(tk[j])) closed += vol[j]; }      // close the whole leg
+            else if(trade.PositionClosePartial(tk[j], NormalizeDouble(cv, 2))) closed += cv;
+           }
+         Print(StringFormat("BASKET %s multi TP target %d hit (%.2f per 0.01) - closed %.2f of %.2f lots", sd, want, per, closed, gOrigLots[k]));
+         break;
+        }
       case BX_TIME_DECAY:
         {
          int bars = (int)((TimeCurrent() - first) / PeriodSeconds(InpEntryTF));
@@ -1202,7 +1237,7 @@ void ManageBasketSide(int side)
   }
 
 // modes that place their own TPs on the legs (the grid's average TP is skipped for these)
-bool BasketOwnsTP() { return InpUseBasketTP && (InpBasketMode == BX_POINTS_AVG || InpBasketMode == BX_PER_LEG || InpBasketMode == BX_LIFO || InpBasketMode == BX_TRAIL || InpBasketMode == BX_HALF_TRAIL); }
+bool BasketOwnsTP() { return InpUseBasketTP && (InpBasketMode == BX_POINTS_AVG || InpBasketMode == BX_PER_LEG || InpBasketMode == BX_LIFO || InpBasketMode == BX_TRAIL || InpBasketMode == BX_HALF_TRAIL || InpBasketMode == BX_MULTI_TP); }
 
 void BasketTP()
   {
