@@ -19,10 +19,12 @@
 //|  HLC3, 40/60, candle close). No ATR / time exit in video mode.   |
 //|  v1.03: basket profit close = $2 per 0.01 lot (per side).        |
 //|  v1.04: 8 basket exit modes ($/lot, points, per-leg, LIFO,       |
-//|  trailing, half+trail, ATR, time decay) + chop both-ways option. |
+//|  trailing, half+trail, ATR, time decay).                         |
+//|  v1.05: ONLY the basket options vs v1.03 - strategy, entries and |
+//|  grid average TP exactly as v1.03 (chop option removed).         |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.04"
+#property version   "1.05"
 #property description "SRK Gold RSI8 Scalper: higher-TF trend + RSI 8 (HLC3) 40/60 pullback entries on M1/M5, with SRK standard add-ons and 10 dashboard styles."
 #property description "Backtest: Every tick based on real ticks, chart = entry TF (M1)."
 #include <Trade\Trade.mqh>
@@ -78,7 +80,6 @@ input double InpBasketATR          = 0.8;    // ATR mode: target distance from a
 input int    InpDecayStartBars     = 30;     // TIME DECAY: target starts falling after N entry-TF bars
 input int    InpDecayBars          = 60;     // TIME DECAY: ... reaching the minimum after N more bars
 input double InpDecayMinUSD        = 0.3;    // TIME DECAY: minimum $ per 0.01 lot (break-even + small)
-input bool   InpChopBothWays       = false;  // CHOP: when the trend is unclear/flat, allow buy AND sell signals
 
 input group "===== Risk ====="
 input ENUM_RL_LOT InpLotMode       = RL_FIXED; // Lot mode
@@ -101,6 +102,7 @@ input int    InpGridMaxLegs      = 4;      // Max legs (incl. first)
 input double InpGridLotInc       = 0.01;   // Linear increase per leg
 input double InpGridMult         = 1.5;    // Martingale multiplier
 input int    InpGridLinLegs      = 3;      // Linear legs before Marti/Fib switch
+input int    InpGridTPPts        = 200;    // Basket TP from average (points)
 input int    InpGridHardSLPts    = 0;      // Hard SL beyond last leg at max legs (points, 0 = off)
 input bool   InpPairClose        = false;  // Floating-loss pair close (best + worst leg)
 input double InpPairProfit       = 1.0;    // Pair close when best + worst >= $
@@ -1010,8 +1012,7 @@ void OnNewBar()
    for(int k = 1; k <= InpLevelLookback; k++) { mn = MathMin(mn, r[k]); mx = MathMax(mx, r[k]); }
    double o1 = iOpen(_Symbol, InpEntryTF, 1), c1 = iClose(_Symbol, InpEntryTF, 1);
    int s = 0;
-   bool chop = InpChopBothWays && gTrend == 0;
-   bool upOK = InpTrendMode == TM_OFF || gTrend == 1 || chop, dnOK = InpTrendMode == TM_OFF || gTrend == -1 || chop;
+   bool upOK = InpTrendMode == TM_OFF || gTrend == 1, dnOK = InpTrendMode == TM_OFF || gTrend == -1;
    if(upOK && mn <= InpBuyLevel && r[0] > r[1] && (!InpNeedCandle || c1 > o1)) s = 1;
    else if(dnOK && mx >= InpSellLevel && r[0] < r[1] && (!InpNeedCandle || c1 < o1)) s = -1;
    if(s == 0) return;
@@ -1200,6 +1201,9 @@ void ManageBasketSide(int side)
      }
   }
 
+// modes that place their own TPs on the legs (the grid's average TP is skipped for these)
+bool BasketOwnsTP() { return InpUseBasketTP && (InpBasketMode == BX_POINTS_AVG || InpBasketMode == BX_PER_LEG || InpBasketMode == BX_LIFO || InpBasketMode == BX_TRAIL || InpBasketMode == BX_HALF_TRAIL); }
+
 void BasketTP()
   {
    if(!InpUseBasketTP) { gBasketTxt = "basket management off"; return; }
@@ -1273,13 +1277,31 @@ void GridSide(int side)
    if(n >= 2)
      {
       double sl = (n >= InpGridMaxLegs && InpGridHardSLPts > 0) ? NormalizeDouble(lastPx - side * InpGridHardSLPts * gPt, _Digits) : 0;
-      if(InpGridNoSL || sl > 0)                                   // TPs are owned by the basket manager
+      if(BasketOwnsTP())                                          // basket mode sets the TPs itself - grid only keeps its SL
+        {
          for(int i = PositionsTotal() - 1; i >= 0; i--)
            {
             ulong t = PositionGetTicket(i);
             if(t == 0 || !MyPos() || ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) != side) continue;
             if(MathAbs(PositionGetDouble(POSITION_SL) - sl) > _Point * 0.5) trade.PositionModify(t, sl, PositionGetDouble(POSITION_TP));
            }
+        }
+      else
+        {
+      double avg = pv / lots, tp = InpGridTPPts > 0 ? NormalizeDouble(avg + side * InpGridTPPts * gPt, _Digits) : 0;
+      double ex = side > 0 ? bid : ask;
+      if(tp > 0 && (side > 0 ? ex >= tp : ex <= tp))
+        {
+         for(int i = PositionsTotal() - 1; i >= 0; i--) { ulong t = PositionGetTicket(i); if(t > 0 && MyPos() && ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) == side) ClosePos(t); }
+         Print("GRID basket TP"); return;
+        }
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+        {
+         ulong t = PositionGetTicket(i);
+         if(t == 0 || !MyPos() || ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) != side) continue;
+         if(MathAbs(PositionGetDouble(POSITION_TP) - tp) > _Point * 0.5 || MathAbs(PositionGetDouble(POSITION_SL) - sl) > _Point * 0.5) trade.PositionModify(t, sl, tp);
+        }
+        }
       if(InpPairClose && n >= 3 && bestT != worstT && bestP + worstP >= InpPairProfit) { ClosePos(bestT); ClosePos(worstT); Print("Pair close: ", DoubleToString(bestP + worstP, 2)); }
      }
   }
