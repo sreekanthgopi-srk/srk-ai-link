@@ -15,9 +15,13 @@
 //|  loss, news, sessions, Friday, CME holidays, seed times.         |
 //|  NEEDS A HEDGING ACCOUNT (Exness / VT Markets standard = hedge). |
 //|  v1.00                                                            |
+//|  v1.01: + CORE MODE 2 "PYRAMID GRID" (2nd video clip): adds trades |
+//|  WITH the move every step (sells below the lowest, buys above the |
+//|  highest), slow lot growth, exit = break-even price + target then |
+//|  trailing (close all if profit drops by the set amount).          |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.00"
+#property version   "1.01"
 #property description "SRK IRONWALL: Flash-Shot entry + zone-recovery hedge + coordinated basket exit for XAUUSD, with SRK standard add-ons and 10 dashboard styles."
 #property description "Backtest: Every tick based on real ticks, hedging account, chart = entry TF (M5)."
 enum ENUM_FLASH   { FS_MOMENTUM = 0, FS_BREAKOUT = 1, FS_EMA_RSI = 2, FS_CANDLE = 3 };
@@ -25,11 +29,15 @@ enum ENUM_DIRS    { DIR_BOTH = 0, DIR_BUY_ONLY = 1, DIR_SELL_ONLY = 2 };
 enum ENUM_ZLOT    { ZL_RECOVERY = 0, ZL_MULT = 1, ZL_ADD = 2 };
 enum ENUM_MAXLEG  { ML_CUT = 0, ML_HOLD = 1 };
 enum ENUM_RL_LOT  { RL_FIXED = 0, RL_RISK_BAL = 1 };
+enum ENUM_CORE    { CM_ZONE = 0, CM_PYRAMID = 1 };
 enum ENUM_THEME   { TH_MIDNIGHT = 0, TH_OCEAN = 1, TH_FOREST = 2, TH_SUNSET = 3, TH_ROYAL = 4, TH_CARBON = 5, TH_PAPER = 6, TH_MATRIX = 7, TH_GOLD = 8, TH_NEON = 9 };
 #include <Trade\Trade.mqh>
 enum ENUM_LOTMODE { LOT_RISK = 0, LOT_FIXED = 1 };
 enum ENUM_GMT_MODE { GMT_AUTO = 0, GMT_MANUAL = 1 };
 enum ENUM_OVERLAP { OVL_HIGHEST = 0, OVL_LOWEST = 1 };
+
+input group "===== Core mode ====="
+input ENUM_CORE InpCoreMode       = CM_ZONE; // Core: ZONE RECOVERY (clip 1, alternate hedges) | PYRAMID GRID (clip 2, add with the move + BE trailing)
 
 input group "===== 1) Flash-Shot Entry ====="
 input ENUM_TIMEFRAMES InpEntryTF   = PERIOD_M5;   // Entry timeframe
@@ -62,6 +70,17 @@ input group "===== 4) Coordinated basket exit ====="
 input double InpTargetPer001       = 2.0;    // Close ALL when basket net >= $ per 0.01 of the first lot (0.01 -> $2)
 input bool   InpTrailBasket        = false;  // After the target, trail instead of closing at once
 input double InpTrailLockPct       = 60;     // Trail: close if profit falls below this % of the peak
+
+input group "===== PYRAMID GRID mode (core 2) ====="
+input int    InpPyrStepPts         = 100;    // Add a trade every N points beyond the highest buy / lowest sell (100 = $1)
+input bool   InpPyrBothWays        = true;   // Add buys above the highest leg AND sells below the lowest leg (video: both)
+input int    InpPyrMaxLegs         = 20;     // Max legs (after this: hold, no new legs)
+input int    InpPyrLotEvery        = 6;      // Lot grows every N legs (video: 0.01 x ~6, then 0.02)
+input double InpPyrLotAdd          = 0.01;   // ... by this much (0.01 -> 0.02 -> 0.03)
+input double InpPyrTargetPer001    = 1.0;    // Target: basket net >= $ per 0.01 of ALL open lots (0.20 lots -> $20)
+input double InpPyrMinTargetUSD    = 2.0;    // ... but at least this many $
+input double InpPyrTrailDropPer001 = 0.4;    // Trailing: close ALL if profit falls this $ per 0.01 lots from its peak
+input bool   InpPyrCloseAtTarget   = false;  // Close at once at the target (no trailing)
 
 input group "===== Protection ====="
 input double InpEquityStopPct      = 25;     // Equity stop: close all if floating loss >= % of balance (0 = off)
@@ -858,6 +877,8 @@ struct Leg { ulong tk; int dir; double lot, open; long tmsc; };
 Leg      gLegs[];
 int      gN = 0;
 double   gBuyLine = 0, gSellLine = 0, gNet = 0, gStartLot = 0;
+double   PyrTarget();
+double   gHiOpen = 0, gLoOpen = 0, gBE = 0, gTgtPx = 0, gLots = 0, gNetLots = 0;
 
 //+------------------------------------------------------------------+
 double VPL()
@@ -896,7 +917,19 @@ void ReadCycle()
    for(int a = 0; a < gN - 1; a++)
       for(int b = a + 1; b < gN; b++)
          if(gLegs[b].tmsc < gLegs[a].tmsc || (gLegs[b].tmsc == gLegs[a].tmsc && gLegs[b].tk < gLegs[a].tk)) { Leg x = gLegs[a]; gLegs[a] = gLegs[b]; gLegs[b] = x; }
-   gBuyLine = 0; gSellLine = 0; gStartLot = 0;
+   gBuyLine = 0; gSellLine = 0; gStartLot = 0; gHiOpen = 0; gLoOpen = 0; gBE = 0; gTgtPx = 0; gLots = 0; gNetLots = 0;
+   double sw = 0;
+   for(int i = 0; i < gN; i++)
+     {
+      gLots += gLegs[i].lot; gNetLots += gLegs[i].dir * gLegs[i].lot; sw += gLegs[i].dir * gLegs[i].lot * gLegs[i].open;
+      if(gHiOpen == 0 || gLegs[i].open > gHiOpen) gHiOpen = gLegs[i].open;
+      if(gLoOpen == 0 || gLegs[i].open < gLoOpen) gLoOpen = gLegs[i].open;
+     }
+   if(MathAbs(gNetLots) > 1e-8)
+     {
+      gBE = sw / gNetLots;                                           // price where the basket = 0
+      gTgtPx = gBE + PyrTarget() / (gNetLots * gVPL);                // price where the basket = target
+     }
    if(gN > 0)
      {
       gStartLot = gLegs[0].lot;
@@ -911,6 +944,12 @@ double FirstLot()
    if(InpLotMode == RL_RISK_BAL && InpBalPer001 > 0) l = 0.01 * MathFloor(AccountInfoDouble(ACCOUNT_BALANCE) / InpBalPer001);
    else if(InpSessionLots && gUseSess) { SessionLot(); if(gSessLot > 0) l = gSessLot; }
    return CeilLot(MathMax(l, SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN)));
+  }
+
+double PyrTarget()
+  {
+   double l = 0; for(int i = 0; i < gN; i++) l += gLegs[i].lot;
+   return MathMax(InpPyrMinTargetUSD, InpPyrTargetPer001 * l / 0.01);
   }
 
 double TargetUSD() { double sl = gN > 0 ? gStartLot : FirstLot(); return InpTargetPer001 * sl / 0.01; }
@@ -935,6 +974,7 @@ double NextLot(int dir)
 //--- theoretical lot plan for the dashboard (start lot, all legs, cut loss at max legs)
 void BuildPlan()
   {
+   if(InpCoreMode == CM_PYRAMID) { BuildPlanPyr(); return; }
    double f = FirstLot(), lots[], opens[]; int dirs[];
    int mx = MathMax(1, InpMaxLegs);
    ArrayResize(lots, mx); ArrayResize(opens, mx); ArrayResize(dirs, mx);
@@ -1103,6 +1143,7 @@ void OnNewBar()
 //+------------------------------------------------------------------+
 void ManageCycle()
   {
+   if(InpCoreMode == CM_PYRAMID) { ManagePyramid(); return; }
    if(gN == 0) { gCycleTxt = "no cycle - waiting for Flash-Shot entry"; return; }
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID), ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double tgt = TargetUSD();
@@ -1148,6 +1189,71 @@ void ManageCycle()
    for(int i = 0; i < gN; i++) { if(gLegs[i].dir > 0) nb += gLegs[i].lot; else ns += gLegs[i].lot; }
    gCycleTxt = StringFormat("legs %d/%d | buy %.2f sell %.2f (net %+.2f) | P/L %.2f / target %.2f%s | %s", gN, InpMaxLegs, nb, ns, nb - ns, gNet, tgt,
                             gPeak > 0 ? StringFormat(" | TRAIL peak %.2f", gPeak) : "", nextTxt);
+  }
+
+
+//+------------------------------------------------------------------+
+//| CORE 2: PYRAMID GRID - add with the move, BE + trailing exit     |
+//+------------------------------------------------------------------+
+double PyrLot(int legIndex)       // legIndex 0 = first trade
+  {
+   int every = MathMax(1, InpPyrLotEvery);
+   return CeilLot((gN > 0 ? gStartLot : FirstLot()) + InpPyrLotAdd * (legIndex / every));
+  }
+
+void ManagePyramid()
+  {
+   if(gN == 0) { gCycleTxt = "no cycle - waiting for Flash-Shot entry"; return; }
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID), ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double tgt = PyrTarget(), drop = InpPyrTrailDropPer001 * gLots / 0.01;
+
+   // exit: target reached -> trail from the peak (or close at once)
+   if(gNet >= tgt)
+     {
+      if(InpPyrCloseAtTarget) { CloseAll(StringFormat("pyramid target %.2f >= %.2f", gNet, tgt)); gWinsToday++; ReadCycle(); return; }
+      gPeak = MathMax(gPeak, gNet);
+     }
+   if(gPeak > 0)
+     {
+      gPeak = MathMax(gPeak, gNet);
+      if(gNet <= gPeak - drop) { CloseAll(StringFormat("pyramid trail: %.2f (peak %.2f - drop %.2f)", gNet, gPeak, drop)); gWinsToday++; ReadCycle(); return; }
+     }
+
+   // add legs WITH the move
+   string nextTxt = "";
+   if(gN >= InpPyrMaxLegs) nextTxt = "MAX LEGS - holding (equity stop protects)";
+   else
+     {
+      double lot = PyrLot(gN);
+      double upPx = gHiOpen + InpPyrStepPts * gPt, dnPx = gLoOpen - InpPyrStepPts * gPt;
+      bool first = gLegs[0].dir > 0;
+      bool upOK = InpPyrBothWays || first, dnOK = InpPyrBothWays || !first;
+      nextTxt = StringFormat("next %.2f: %s%s", lot, upOK ? "BUY >= " + DoubleToString(upPx, _Digits) : "", dnOK ? (upOK ? " / " : "") + "SELL <= " + DoubleToString(dnPx, _Digits) : "");
+      if(TimeCurrent() - gLastLegT >= InpMinSecsBetween)
+        {
+         int d = 0;
+         if(upOK && ask >= upPx) d = 1; else if(dnOK && bid <= dnPx) d = -1;
+         if(d != 0 && SendMarket(d > 0, lot, 0, 0, InpComment + "_P" + IntegerToString(gN + 1)))
+           {
+            gLastLegT = TimeCurrent();
+            gLastSignal = StringFormat("PYRAMID leg %d %s %.2f at %s", gN + 1, d > 0 ? "BUY" : "SELL", lot, DoubleToString(d > 0 ? ask : bid, _Digits));
+            Print("IRONWALL ", gLastSignal);
+            ReadCycle();
+           }
+        }
+     }
+   double nb = 0, ns = 0;
+   for(int i = 0; i < gN; i++) { if(gLegs[i].dir > 0) nb += gLegs[i].lot; else ns += gLegs[i].lot; }
+   gCycleTxt = StringFormat("legs %d/%d | buy %.2f sell %.2f (net %+.2f) | P/L %.2f / target %.2f%s | %s", gN, InpPyrMaxLegs, nb, ns, nb - ns, gNet, tgt,
+                            gPeak > 0 ? StringFormat(" | TRAIL peak %.2f, close at %.2f", gPeak, gPeak - drop) : "", nextTxt);
+  }
+
+void BuildPlanPyr()
+  {
+   double f = FirstLot(), tot = 0; string s = "";
+   int mx = MathMax(1, InpPyrMaxLegs);
+   for(int i = 0; i < mx; i++) { double l = CeilLot(f + InpPyrLotAdd * (i / MathMax(1, InpPyrLotEvery))); tot += l; if(i % MathMax(1, InpPyrLotEvery) == 0) s += (i > 0 ? ", " : "") + StringFormat("legs %d+ %.2f", i + 1, l); }
+   gPlanTxt = StringFormat("step %d pts | %s | total at max %.2f lots | target $%.2f per 0.01 lots, trail drop $%.2f per 0.01", InpPyrStepPts, s, tot, InpPyrTargetPer001, InpPyrTrailDropPer001);
   }
 
 //+------------------------------------------------------------------+
@@ -1204,11 +1310,22 @@ void DrawDashboard()
    TLbl(0, U("SRK IRONWALL Hedge") + sp + _Symbol + " " + EnumToString(InpEntryTF) + sp + "magic " + IntegerToString(InpMagic) + sp + TH.name, TH.title);
    TLbl(1, U("1 Flash-Shot: ") + FlashName() + sp + (InpDirection == DIR_BOTH ? "both ways" : (InpDirection == DIR_BUY_ONLY ? "BUY only" : "SELL only")) + sp + "last: " + gSigTxt, TH.accent);
    string rm = InpRecoveryMode == ZL_RECOVERY ? "RECOVERY calc" : (InpRecoveryMode == ZL_MULT ? "x" + DoubleToString(InpMultiplier, 2) : "+" + DoubleToString(InpLinearAdd, 2));
+   if(InpCoreMode == CM_PYRAMID)
+      TLbl(2, StringFormat("%sadd every %d pts WITH the move (%s)%slots +%.2f every %d legs%smax legs %d", U("CORE PYRAMID GRID: "), InpPyrStepPts, InpPyrBothWays ? "both ways" : "trade side only", sp, InpPyrLotAdd, InpPyrLotEvery, sp, InpPyrMaxLegs), TH.text);
+   else
    TLbl(2, StringFormat("%szone %d pts%sTP line %d pts%slots %s%smax legs %d (%s)", U("2 Hedge / 3 Recovery: "), InpZonePts, sp, InpTPPts, sp, rm, sp, InpMaxLegs, InpAtMaxLegs == ML_CUT ? "cut" : "hold"), TH.text);
    TLbl(3, U("Plan: ") + gPlanTxt, TH.dim);
    TLbl(4, U("Cycle: ") + gCycleTxt, gN > 0 ? (gNet >= 0 ? TH.good : TH.bad) : TH.dim);
+   if(InpCoreMode == CM_PYRAMID)
+      TLbl(5, gN > 0 ? StringFormat("%sBE price %s%starget price %s%shighest leg %s%slowest leg %s", U("Break even: "), gBE > 0 ? DoubleToString(gBE, _Digits) : "hedged (net 0)", sp,
+           gTgtPx > 0 ? DoubleToString(gTgtPx, _Digits) : "-", sp, DoubleToString(gHiOpen, _Digits), sp, DoubleToString(gLoOpen, _Digits)) : U("Break even: ") + "-", TH.text);
+   else
    TLbl(5, gN > 0 ? StringFormat("%sBUY line %s%sSELL line %s%sbuy TP %s%ssell TP %s", U("Zone: "), DoubleToString(gBuyLine, _Digits), sp, DoubleToString(gSellLine, _Digits), sp,
         DoubleToString(gBuyLine + InpTPPts * gPt, _Digits), sp, DoubleToString(gSellLine - InpTPPts * gPt, _Digits)) : U("Zone: ") + "-", TH.text);
+   if(InpCoreMode == CM_PYRAMID)
+      TLbl(6, StringFormat("%starget $%.2f per 0.01 open lots (min $%.2f)%s%s%sequity stop %s", U("4 Basket exit: "), InpPyrTargetPer001, InpPyrMinTargetUSD, sp,
+           InpPyrCloseAtTarget ? "close at once" : StringFormat("then TRAIL, close if profit drops $%.2f per 0.01", InpPyrTrailDropPer001), sp, InpEquityStopPct > 0 ? DoubleToString(InpEquityStopPct, 0) + "%" : "off"), TH.text);
+   else
    TLbl(6, StringFormat("%s%.2f per 0.01 first lot%s%s%sequity stop %s", U("4 Basket exit: "), InpTargetPer001, sp, InpTrailBasket ? StringFormat("trail lock %.0f%%", InpTrailLockPct) : "close all at once", sp,
         InpEquityStopPct > 0 ? DoubleToString(InpEquityStopPct, 0) + "%" : "off"), TH.text);
    TLbl(7, StringFormat("%scycles %d%swon %d%scut %d%sday P/L %.2f%sspread %.0f%s%s", U("Today: "), gCyclesToday, sp, gWinsToday, sp, gCutsToday, sp, gDayPnL, sp, gSpreadPts,
@@ -1235,6 +1352,15 @@ void DrawDashboard()
 void DrawLines()
   {
    if(!gDraw) return;
+   if(InpCoreMode == CM_PYRAMID)
+     {
+      bool p = gN > 0;
+      HL("BE",   p ? gBE : 0, InpBEClr, 3, STYLE_SOLID, "IRONWALL break-even price (all positions)");
+      HL("TGT",  p ? gTgtPx : 0, gNetLots > 0 ? InpBuyTPClr : InpSellTPClr, 4, STYLE_SOLID, "IRONWALL basket target price");
+      HL("PUP",  p && (InpPyrBothWays || gLegs[0].dir > 0) && gN < InpPyrMaxLegs ? gHiOpen + InpPyrStepPts * gPt : 0, clrDodgerBlue, 1, STYLE_DOT, "next pyramid BUY");
+      HL("PDN",  p && (InpPyrBothWays || gLegs[0].dir < 0) && gN < InpPyrMaxLegs ? gLoOpen - InpPyrStepPts * gPt : 0, clrOrangeRed, 1, STYLE_DOT, "next pyramid SELL");
+      return;
+     }
    static double lb = -1, ls = -1;
    if(gBuyLine == lb && gSellLine == ls) return;
    lb = gBuyLine; ls = gSellLine;
@@ -1279,7 +1405,7 @@ int OnInit()
    ReadCycle();
    BuildPlan();
    EventSetTimer(1);
-   Print("SRK IRONWALL started | ", FlashName(), " | zone ", InpZonePts, " TP ", InpTPPts, " pts | max legs ", InpMaxLegs, " | plan: ", gPlanTxt);
+   Print("SRK IRONWALL v1.01 started | core ", InpCoreMode == CM_PYRAMID ? "PYRAMID GRID" : "ZONE RECOVERY", " | ", FlashName(), " | plan: ", gPlanTxt);
    if(gN > 0) Print("Resumed open cycle: ", gN, " legs");
    return INIT_SUCCEEDED;
   }
