@@ -1041,7 +1041,7 @@ void BasketTP()
          if(t == 0 || !MyPos()) continue;
          if(((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1) != side) continue;
          lots += PositionGetDouble(POSITION_VOLUME);
-         pl += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP) + PositionGetDouble(POSITION_COMMISSION);
+         pl += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
          n++;
         }
       if(n == 0) continue;
