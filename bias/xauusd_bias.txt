@@ -1,0 +1,13 @@
+# SRK Liquidity Sweep EA - auto bias file (read when InpBiasSource = BIAS_URL_FILE)
+# Times are SERVER time (Exness GMT+0). direction = SELL | BUY | AUTO | NONE
+# Source: TradeOS Liquidity-Sweep analysis 2026-12-13 (H1/H4/D1 bearish, last price 3720.19)
+direction=SELL
+sell_zone_low=3740.00
+sell_zone_high=3757.00
+buy_zone_low=3641.00
+buy_zone_high=3683.00
+invalid_up=3756.75
+invalid_down=3641.13
+valid_from=2026.12.13 22:00
+valid_until=2026.12.15 00:00
+note=TradeOS: sell buy-side sweep of 3740-3757; PPI Mon 16:30 Bahrain

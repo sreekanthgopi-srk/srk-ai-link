@@ -15,9 +15,11 @@
 //|  SRK test (gold M15, Dec 2025 - Dec 2026, worst-case fills):     |
 //|  with-trend + confirmation + 3R: +0.32R/trade, PF 1.50, 129 trades|
 //|  54/54 nearby settings positive. TP1 50% partial lowered results.|
+//|  v1.01: DIRECTION & ZONES (TradeOS bias) - manual inputs or auto |
+//|  text file (OFF). Narrows trades only; EMA200 rule stays on.     |
 //+------------------------------------------------------------------+
 #property copyright "SRK ALGOS"
-#property version   "1.00"
+#property version   "1.01"
 #property description "SRK Liquidity Sweep 7-Agent EA: Scout, Liquidity Mapper, Sweep Hunter, Analyst (rules + optional Claude), Guardian (risk + kill switch), Execution (TP1/TP2/BE/trail), Chronicle (journal)."
 #property description "Backtest: Every tick based on real ticks, chart M15 (signal TF input)."
 #include <Trade\Trade.mqh>
@@ -27,6 +29,8 @@ enum ENUM_OVERLAP { OVL_HIGHEST = 0, OVL_LOWEST = 1 };
 enum ENUM_SW_LOT  { SW_FIXED = 0, SW_RISK = 1 };
 enum ENUM_TREND_F { TF_WITH = 0, TF_OFF = 1, TF_AGAINST = 2 };
 enum ENUM_GLOT    { GL_LINEAR = 0, GL_MARTI = 1, GL_FIB = 2, GL_LIN_MARTI = 3, GL_LIN_FIB = 4, GL_FIXED = 5 };
+enum ENUM_DIR     { DIR_AUTO = 0, DIR_BUY_ONLY = 1, DIR_SELL_ONLY = 2, DIR_NO_TRADE = 3 };
+enum ENUM_BIASSRC { BIAS_MANUAL = 0, BIAS_URL_FILE = 1 };
 enum ENUM_THEME   { TH_MIDNIGHT = 0, TH_OCEAN = 1, TH_FOREST = 2, TH_SUNSET = 3, TH_ROYAL = 4, TH_CARBON = 5, TH_PAPER = 6, TH_MATRIX = 7, TH_GOLD = 8, TH_NEON = 9 };
 
 input group "===== 1 SCOUT + 2 LIQUIDITY MAPPER ====="
@@ -50,6 +54,22 @@ input string InpClaudeKey        = "";     // Claude API key (type it here on yo
 input string InpClaudeModel      = "claude-haiku-5-5"; // Claude model
 input int    InpClaudeTimeoutMs  = 3000;   // Claude timeout (ms) - slower = rules decide
 input bool   InpClaudeFailTake   = true;   // If Claude fails / times out: true = take (rules), false = skip
+
+input group "===== DIRECTION & ZONES (TradeOS bias - narrows trades, EMA200 rule stays on) ====="
+input ENUM_BIASSRC InpBiasSource = BIAS_MANUAL;   // Bias source: manual inputs below / auto text file (URL)
+input ENUM_DIR  InpDirection     = DIR_SELL_ONLY;  // Direction while the bias is valid (AUTO = EMA200 rule only)
+input datetime  InpBiasStart     = D'2026.12.13 22:00'; // Bias valid from (server time; Exness GMT+0 = 01:00 Mon Bahrain)
+input int       InpBiasHours     = 26;     // Bias valid for N hours, then back to AUTO
+input bool      InpUseZones      = true;   // Only trade sweeps of levels inside the zones below
+input double    InpSellZoneLow   = 3740.0; // Sell zone low  (buy-side liquidity to be swept)
+input double    InpSellZoneHigh  = 3757.0; // Sell zone high
+input double    InpBuyZoneLow    = 3641.0; // Buy zone low   (sell-side liquidity to be swept)
+input double    InpBuyZoneHigh   = 3683.0; // Buy zone high
+input int       InpZoneTolPts    = 100;    // Zone tolerance (points, 100 = $1)
+input double    InpInvalidUp     = 3756.75; // Signal-TF close ABOVE this blocks sells until bias ends (0 = off)
+input double    InpInvalidDown   = 3641.13; // Signal-TF close BELOW this blocks buys until bias ends (0 = off)
+input string    InpBiasURL       = "https://raw.githubusercontent.com/sreekanthgopi-srk/srk-ai-link/main/bias/xauusd_bias.txt"; // Auto bias file (allow raw.githubusercontent.com in WebRequest)
+input int       InpBiasRefreshMin= 15;     // Auto file refresh (minutes)
 
 input group "===== 5 GUARDIAN (risk) ====="
 input ENUM_SW_LOT InpLotMode     = SW_FIXED; // Lot mode
@@ -895,6 +915,109 @@ string   gLastSweep = "-", gLastAnalyst = "-", gLastClaude = "-", gLastVeto = "-
 int TFSec() { return PeriodSeconds(InpSigTF); }
 
 //+------------------------------------------------------------------+
+//| DIRECTION & ZONES (TradeOS bias, manual or auto file)            |
+//+------------------------------------------------------------------+
+struct Bias { int dir; double sZL, sZH, bZL, bZH, invUp, invDn; datetime from, until; bool upHit, dnHit; string src, note; };
+Bias     gB;
+datetime gBiasFetch = 0;
+
+string DirName(int d) { return d == DIR_BUY_ONLY ? "BUY ONLY" : (d == DIR_SELL_ONLY ? "SELL ONLY" : (d == DIR_NO_TRADE ? "NO TRADE" : "AUTO")); }
+
+bool BiasActive() { datetime n = TimeCurrent(); return gB.dir != DIR_AUTO && n >= gB.from && n < gB.until; }
+
+void BiasManual()
+  {
+   gB.dir = InpDirection; gB.sZL = InpSellZoneLow; gB.sZH = InpSellZoneHigh; gB.bZL = InpBuyZoneLow; gB.bZH = InpBuyZoneHigh;
+   gB.invUp = InpInvalidUp; gB.invDn = InpInvalidDown; gB.from = InpBiasStart; gB.until = InpBiasStart + InpBiasHours * 3600;
+   gB.upHit = false; gB.dnHit = false; gB.src = "manual"; gB.note = "";
+  }
+
+// auto file: key=value lines - direction=SELL|BUY|AUTO|NONE, sell_zone_low/high, buy_zone_low/high, invalid_up/down,
+// valid_from / valid_until = yyyy.mm.dd hh:mi (server time), note=...
+void BiasFetch()
+  {
+   if(InpBiasSource != BIAS_URL_FILE || gTester) return;
+   if(gBiasFetch > 0 && TimeLocal() - gBiasFetch < InpBiasRefreshMin * 60) return;
+   gBiasFetch = TimeLocal();
+   char data[], res[]; string rh;
+   ResetLastError();
+   int code = WebRequest("GET", InpBiasURL, "", 5000, data, res, rh);
+   if(code != 200)
+     {
+      gB.dir = DIR_AUTO; gB.src = code == -1 ? StringFormat("file error %d (allow raw.githubusercontent.com)", GetLastError()) : StringFormat("file HTTP %d", code);
+      return;
+     }
+   string txt = CharArrayToString(res, 0, WHOLE_ARRAY, CP_UTF8), lines[];
+   int n = StringSplit(txt, '\n', lines);
+   Bias b; b.dir = DIR_AUTO; b.sZL = 0; b.sZH = 0; b.bZL = 0; b.bZH = 0; b.invUp = 0; b.invDn = 0; b.from = 0; b.until = 0; b.note = "";
+   for(int k = 0; k < n; k++)
+     {
+      string ln = lines[k]; StringTrimLeft(ln); StringTrimRight(ln);
+      int eq = StringFind(ln, "=");
+      if(eq <= 0 || StringSubstr(ln, 0, 1) == "#") continue;
+      string key = StringSubstr(ln, 0, eq), v = StringSubstr(ln, eq + 1);
+      StringTrimRight(key); StringTrimLeft(v); StringToLower(key);
+      string vu = v; StringToUpper(vu);
+      if(key == "direction") b.dir = StringFind(vu, "SELL") >= 0 ? DIR_SELL_ONLY : (StringFind(vu, "BUY") >= 0 ? DIR_BUY_ONLY : (StringFind(vu, "NONE") >= 0 ? DIR_NO_TRADE : DIR_AUTO));
+      else if(key == "sell_zone_low") b.sZL = StringToDouble(v);
+      else if(key == "sell_zone_high") b.sZH = StringToDouble(v);
+      else if(key == "buy_zone_low") b.bZL = StringToDouble(v);
+      else if(key == "buy_zone_high") b.bZH = StringToDouble(v);
+      else if(key == "invalid_up") b.invUp = StringToDouble(v);
+      else if(key == "invalid_down") b.invDn = StringToDouble(v);
+      else if(key == "valid_from") b.from = StringToTime(v);
+      else if(key == "valid_until") b.until = StringToTime(v);
+      else if(key == "note") b.note = v;
+     }
+   if(b.until <= TimeCurrent()) { gB.dir = DIR_AUTO; gB.src = "file expired"; return; }
+   bool changed = b.dir != gB.dir || b.until != gB.until || b.invUp != gB.invUp || b.invDn != gB.invDn;
+   b.upHit = changed ? false : gB.upHit; b.dnHit = changed ? false : gB.dnHit;
+   b.src = "auto file"; 
+   gB = b;
+   if(changed) Print("BIAS from file: ", DirName(gB.dir), " until ", TimeToString(gB.until), " ", gB.note);
+  }
+
+// new signal bar: invalidation by close beyond the levels
+void BiasInvalidation(double close1)
+  {
+   if(!BiasActive()) return;
+   if(gB.invUp > 0 && close1 > gB.invUp && !gB.upHit) { gB.upHit = true; Print("BIAS: close ", DoubleToString(close1, _Digits), " above ", DoubleToString(gB.invUp, _Digits), " - sells blocked until bias ends"); }
+   if(gB.invDn > 0 && close1 < gB.invDn && !gB.dnHit) { gB.dnHit = true; Print("BIAS: close ", DoubleToString(close1, _Digits), " below ", DoubleToString(gB.invDn, _Digits), " - buys blocked until bias ends"); }
+  }
+
+bool BiasAllows(int side, double lvl, string &why)
+  {
+   why = "";
+   if(!BiasActive()) return true;
+   if(gB.dir == DIR_NO_TRADE) { why = "bias NO TRADE"; return false; }
+   if(gB.dir == DIR_BUY_ONLY && side < 0) { why = "bias BUY ONLY"; return false; }
+   if(gB.dir == DIR_SELL_ONLY && side > 0) { why = "bias SELL ONLY"; return false; }
+   if(side < 0 && gB.upHit) { why = "bias invalidated (close above " + DoubleToString(gB.invUp, _Digits) + ")"; return false; }
+   if(side > 0 && gB.dnHit) { why = "bias invalidated (close below " + DoubleToString(gB.invDn, _Digits) + ")"; return false; }
+   bool useZ = (gB.src == "manual") ? InpUseZones : true;
+   double tol = InpZoneTolPts * gPt;
+   if(useZ && side < 0 && gB.sZH > 0 && (lvl < gB.sZL - tol || lvl > gB.sZH + tol)) { why = StringFormat("level %s outside sell zone %s-%s", DoubleToString(lvl, _Digits), DoubleToString(gB.sZL, 2), DoubleToString(gB.sZH, 2)); return false; }
+   if(useZ && side > 0 && gB.bZH > 0 && (lvl < gB.bZL - tol || lvl > gB.bZH + tol)) { why = StringFormat("level %s outside buy zone %s-%s", DoubleToString(lvl, _Digits), DoubleToString(gB.bZL, 2), DoubleToString(gB.bZH, 2)); return false; }
+   return true;
+  }
+
+string BiasText()
+  {
+   if(!BiasActive())
+     {
+      if(gB.dir != DIR_AUTO && TimeCurrent() < gB.from) return "Bias: " + DirName(gB.dir) + " starts " + TimeToString(gB.from) + " (" + gB.src + ") - now AUTO (EMA200)";
+      return "Bias: AUTO - EMA200 rule only (" + gB.src + ")";
+     }
+   string z = "";
+   if(gB.dir != DIR_BUY_ONLY && gB.sZH > 0) z += StringFormat(" | sell zone %.2f-%.2f", gB.sZL, gB.sZH);
+   if(gB.dir != DIR_SELL_ONLY && gB.bZH > 0) z += StringFormat(" | buy zone %.2f-%.2f", gB.bZL, gB.bZH);
+   string inv = "";
+   if(gB.invUp > 0) inv += StringFormat(" | invalid > %.2f%s", gB.invUp, gB.upHit ? " HIT" : "");
+   if(gB.invDn > 0) inv += StringFormat(" | invalid < %.2f%s", gB.invDn, gB.dnHit ? " HIT" : "");
+   return "Bias: " + DirName(gB.dir) + z + inv + " | until " + TimeToString(gB.until, TIME_DATE | TIME_MINUTES) + " (" + gB.src + ")";
+  }
+
+//+------------------------------------------------------------------+
 //| 7 CHRONICLE - CSV journal (Common\Files)                         |
 //+------------------------------------------------------------------+
 void Journal(string ev, int side, double level, double ext, double trig, double sl, double tp, int score, string claude, string decision, string reason, double profit)
@@ -1311,6 +1434,7 @@ void NewBarPipeline()
    double hi = r[i].high, lo = r[i].low, op = r[i].open, cl = r[i].close, rng = hi - lo;
    if(rng <= 0) return;
    double A = gATR;
+   BiasInvalidation(cl);
    for(int q = 0; q < gLiqN; q++)
      {
       double lvl = gLiq[q].price;
@@ -1333,7 +1457,9 @@ void NewBarPipeline()
       double R = MathAbs(trig - sl), tp = trig + side * InpTP2R * R;
       int score = AnalystScore(side, depth, wick, gLiq[q].kind, withTrend);
       string why = "";
-      if(InpTrendFilter == TF_WITH && !withTrend) why = "against EMA trend";
+      string bw;
+      if(!BiasAllows(side, lvl, bw)) why = bw;
+      else if(InpTrendFilter == TF_WITH && !withTrend) why = "against EMA trend";
       else if(InpTrendFilter == TF_AGAINST && withTrend) why = "with EMA trend (filter = against)";
       else if(R < InpMinRATR * A || R > InpMaxRATR * A) why = StringFormat("risk %.2f ATR outside %.1f-%.1f", R / A, InpMinRATR, InpMaxRATR);
       else if(score < InpMinScore) why = StringFormat("score %d < %d", score, InpMinScore);
@@ -1439,7 +1565,7 @@ void DrawDashboard()
    datetime now = gTester ? TimeCurrent() : TimeLocal();
    if(now - last < (gTester ? 60 : 1) && !gDashForce) return;
    last = now; gDashForce = false;
-   int rows = 17, w = 760;
+   int rows = 18, w = 760;
    TRect("BG", InpDashX, InpDashY, w, rows * RowH() + 22, TH.bg, TH.border);
    TRect("HEAD", InpDashX + 1, InpDashY + 1, w - 2, RowH() + 6, TH.head, TH.head);
    string sp = TH.sep;
@@ -1486,6 +1612,7 @@ void DrawDashboard()
    ExtraButton("CLAUDEBTN", gClaudeOn ? "CLAUDE ANALYST ON" : "CLAUDE ANALYST OFF", InpDashX + 214, y, 180, gClaudeOn ? C'90,60,160' : C'50,50,70');
    double bal = AccountInfoDouble(ACCOUNT_BALANCE), eq = AccountInfoDouble(ACCOUNT_EQUITY), dd = bal > 0 ? (bal - eq) / bal * 100 : 0;
    TLbl(15, StringFormat("%s%.2f%sequity %.2f%sDD %.2f%%", U("Balance: "), bal, sp, eq, sp, dd), dd > 5 ? TH.warn : TH.text);
+   TLbl(17, BiasText(), BiasActive() ? (gB.upHit || gB.dnHit ? TH.warn : TH.accent) : TH.dim);
    TLbl(16, StringFormat("%s%s%sGMT %s%slast: %.70s", U("Server: "), TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS), sp, TimeToString(GMTNow(), TIME_MINUTES), sp, gLastSignal), TH.dim);
   }
 
@@ -1543,6 +1670,9 @@ int OnInit()
    if(InpUseClaude && gTester) Print("CLAUDE: not available in the Strategy Tester (no internet) - rule-based analyst only");
    if(InpUseClaude && InpClaudeKey == "") Print("CLAUDE: InpUseClaude=true but no API key - rule-based analyst only");
    if(!gTester && Period() != InpSigTF) Print("TIP: open the chart on ", EnumToString(InpSigTF), " to see the levels and sweeps on the same candles.");
+   BiasManual();
+   if(InpBiasSource == BIAS_URL_FILE) { gB.dir = DIR_AUTO; gB.src = gTester ? "file (tester: AUTO)" : "file loading"; BiasFetch(); }
+   if(!gTester) Print(BiasText());
    gSet.active = false;
    gDayKey = 0;
    EventSetTimer(1);
@@ -1565,6 +1695,7 @@ void OnTimer()
    static datetime lastOff = 0;
    if(TimeCurrent() - lastOff > 3600) { UpdateGMTOffset(); lastOff = TimeCurrent(); }
    if(InpUseNews && TimeCurrent() - gLastNewsLoad > 3600) LoadNewsLive();
+   BiasFetch();
    UpdateNews(TimeCurrent());
    DrawDashboard();
   }
