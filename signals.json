@@ -1,5 +1,5 @@
 {
- "updated_utc": "2026-12-20T07:50:19Z",
+ "updated_utc": "2026-12-20T08:50:07Z",
  "source": "Twelve Data H1 (H4 resampled)",
  "XAUUSD": {
   "mode": "TREND",
@@ -7,7 +7,7 @@
   "sell": 1,
   "risk": 1.0,
   "note": "H4 TREND ADX 32 CHOP 26 dir -1 | H1 RANGE ADX 14 CHOP 100",
-  "h1_bar": "2026-12-20 17:00:00",
+  "h1_bar": "2026-12-20 18:00:00",
   "h4_bar": "2026-12-20 12:00:00"
  },
  "BTCUSD": {
@@ -15,8 +15,8 @@
   "buy": 0,
   "sell": 0,
   "risk": 1.0,
-  "note": "H4 RANGE ADX 18 CHOP 48 dir +1 | H1 NEUTRAL ADX 25 CHOP 48",
-  "h1_bar": "2026-12-20 06:00:00",
-  "h4_bar": "2026-12-20 00:00:00"
+  "note": "H4 RANGE ADX 17 CHOP 44 dir +1 | H1 NEUTRAL ADX 24 CHOP 44",
+  "h1_bar": "2026-12-20 07:00:00",
+  "h4_bar": "2026-12-20 04:00:00"
  }
 }
